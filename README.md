@@ -58,10 +58,20 @@
 - **Xcode Command Line Tools**（`xcode-select --install`）
 - **[Homebrew](https://brew.sh)**（安装服务时会自动检测并安装 `sing-box`）
 
-### 1. 编译并安装应用
+### 1. 安装应用
+
+**方式一：直接下载预编译版本（推荐）**
+
+前往 [Releases](https://github.com/beansiayo/SFMBar/releases/latest) 下载 `SFMBar-*-macos-universal.zip`（支持 Apple Silicon 与 Intel），解压后将 `SFMBar.app` 拖入 `/Applications` 或 `~/Applications`。
+
+> 若首次打开提示「无法验证开发者」，执行以下任一操作放行：
+> - 在终端运行 `xattr -dr com.apple.quarantine /Applications/SFMBar.app`
+> - 或前往「系统设置 → 隐私与安全性」点击 **仍要打开**
+
+**方式二：从源码编译**
 
 ```bash
-git clone https://github.com/<your-username>/SFMBar.git
+git clone https://github.com/beansiayo/SFMBar.git
 cd SFMBar
 make install
 ```
@@ -108,13 +118,21 @@ TUN 模式创建虚拟网卡和路由表需要 `root` 权限。为避免每次�
 ## 开发与打包
 
 ```bash
-make build             # 编译至 build/SFMBar.app（不影响正在运行的实例）
+make build             # 编译当前架构至 build/SFMBar.app（不影响正在运行的实例）
+make universal         # 编译 Apple Silicon + Intel 通用版本
 make install           # 编译安装至 ~/Applications/SFMBar.app 并启动
-make dist              # 生成发布包 dist/SFMBar-<version>-macos.zip
+make dist              # 生成通用发布包 dist/SFMBar-<version>-macos-universal.zip 与 SHA-256
 make icon              # 重新生成 Resources/AppIcon.icns
 make daemon-install    # 安装或重装原生 sing-box 后台服务
 make daemon-uninstall  # 卸载后台服务（保留本地配置）
 make clean             # 清理 build/ 与 dist/
+```
+
+推送形如 `v1.0.0` 的 Git 标签时，GitHub Actions（`.github/workflows/release.yml`）会自动构建通用二进制并发布 Release：
+
+```bash
+git tag v1.0.0
+git push origin v1.0.0
 ```
 
 ---

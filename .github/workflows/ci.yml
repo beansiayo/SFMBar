@@ -16,23 +16,22 @@ jobs:
       - name: Verify Swift toolchain
         run: swiftc --version
 
-      - name: Build SFMBar.app
-        run: make build
+      - name: Build Universal SFMBar.app
+        run: make dist
 
-      - name: Verify bundle structure
+      - name: Verify bundle and architectures
         run: |
           test -x build/SFMBar.app/Contents/MacOS/SFMBar
           test -f build/SFMBar.app/Contents/Info.plist
           test -f build/SFMBar.app/Contents/Resources/AppIcon.icns
           test -x build/SFMBar.app/Contents/Resources/install_daemon.sh
           test -x build/SFMBar.app/Contents/Resources/uninstall_daemon.sh
+          lipo -info build/SFMBar.app/Contents/MacOS/SFMBar | grep -q "arm64"
+          lipo -info build/SFMBar.app/Contents/MacOS/SFMBar | grep -q "x86_64"
           codesign --verify --deep --strict build/SFMBar.app
-
-      - name: Package release archive
-        run: make dist
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v4
         with:
-          name: SFMBar-macos
-          path: dist/*.zip
+          name: SFMBar-macos-universal
+          path: dist/*

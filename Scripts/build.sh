@@ -3,6 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 LAUNCH=true
+UNIVERSAL=false
 APP_PATH="$HOME/Applications/SFMBar.app"
 
 while [[ $# -gt 0 ]]; do
@@ -11,8 +12,12 @@ while [[ $# -gt 0 ]]; do
       LAUNCH=false
       shift
       ;;
+    --universal)
+      UNIVERSAL=true
+      shift
+      ;;
     -h|--help)
-      echo "Usage: $0 [--no-launch] [output_app_path]"
+      echo "Usage: $0 [--no-launch] [--universal] [output_app_path]"
       exit 0
       ;;
     *)
@@ -35,12 +40,36 @@ if [[ "$LAUNCH" == "true" ]]; then
   sleep 0.3
 fi
 
-swiftc -O -swift-version 5 -framework Cocoa -framework UniformTypeIdentifiers -framework Network -framework UserNotifications \
-  "$ROOT_DIR/Sources"/*.swift \
-  -o "$APP_PATH/Contents/MacOS/SFMBar"
+SWIFT_FLAGS=(
+  -O
+  -swift-version 5
+  -framework Cocoa
+  -framework UniformTypeIdentifiers
+  -framework Network
+  -framework UserNotifications
+)
+
+if [[ "$UNIVERSAL" == "true" ]]; then
+  TMP_DIR="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DIR"' EXIT
+  swiftc "${SWIFT_FLAGS[@]}" -target arm64-apple-macos13.0 \
+    "$ROOT_DIR/Sources"/*.swift \
+    -o "$TMP_DIR/SFMBar-arm64"
+  swiftc "${SWIFT_FLAGS[@]}" -target x86_64-apple-macos13.0 \
+    "$ROOT_DIR/Sources"/*.swift \
+    -o "$TMP_DIR/SFMBar-x86_64"
+  lipo -create \
+    "$TMP_DIR/SFMBar-arm64" \
+    "$TMP_DIR/SFMBar-x86_64" \
+    -output "$APP_PATH/Contents/MacOS/SFMBar"
+else
+  swiftc "${SWIFT_FLAGS[@]}" \
+    "$ROOT_DIR/Sources"/*.swift \
+    -o "$APP_PATH/Contents/MacOS/SFMBar"
+fi
 
 SIGN_ID="${SIGN_IDENTITY:-SFMBar Local Signing}"
-if security find-identity -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
+if [[ -n "$SIGN_ID" ]] && security find-identity -p codesigning 2>/dev/null | grep -q "$SIGN_ID"; then
   codesign --force --deep --sign "$SIGN_ID" "$APP_PATH"
 else
   codesign --force --deep --sign - "$APP_PATH"

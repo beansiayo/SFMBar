@@ -1,0 +1,70 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Sync version from tag
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          VERSION="${TAG#v}"
+          /usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $VERSION" Resources/Info.plist
+          echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
+          echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
+
+      - name: Build Universal release archive
+        env:
+          SIGN_IDENTITY: ""
+        run: make dist
+
+      - name: Verify Universal binary and signature
+        run: |
+          lipo -info build/SFMBar.app/Contents/MacOS/SFMBar
+          lipo -info build/SFMBar.app/Contents/MacOS/SFMBar | grep -q "arm64"
+          lipo -info build/SFMBar.app/Contents/MacOS/SFMBar | grep -q "x86_64"
+          codesign --verify --deep --strict build/SFMBar.app
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          ARCHIVE="dist/SFMBar-${RELEASE_VERSION}-macos-universal.zip"
+          SHAFILE="${ARCHIVE}.sha256"
+          SHA="$(awk '{print $1}' "$SHAFILE")"
+
+          cat > /tmp/release_notes.md <<EOF
+          ## SFMBar ${RELEASE_TAG}
+
+          Universal binary for **macOS 13+** (Apple Silicon & Intel).
+
+          ### 安装说明
+          1. 下载 \`SFMBar-${RELEASE_VERSION}-macos-universal.zip\`，解压后将 \`SFMBar.app\` 拖入 \`/Applications\`（或 \`~/Applications\`）；
+          2. 本应用暂未做 Apple 开发者公证，如首次打开提示「无法验证开发者」，在终端执行以下命令即可放行：
+             \`\`\`bash
+             xattr -dr com.apple.quarantine /Applications/SFMBar.app
+             \`\`\`
+          3. 启动后右键菜单栏图标 → 点击 **「安装并开启原生内核…」** 完成一次性授权，然后导入配置即可使用。
+
+          ### SHA-256
+          \`\`\`text
+          ${SHA}  SFMBar-${RELEASE_VERSION}-macos-universal.zip
+          \`\`\`
+          EOF
+
+          gh release create "${RELEASE_TAG}" \
+            "${ARCHIVE}" \
+            "${SHAFILE}" \
+            --title "SFMBar ${RELEASE_TAG}" \
+            --notes-file /tmp/release_notes.md \
+            --generate-notes
