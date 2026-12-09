@@ -95,10 +95,13 @@ final class SettingsWindowController: NSWindowController {
     private let isProxyConnected: () -> Bool
     private let onKernelUpgraded: () -> Void
     private let onIPv6ModeChanged: () -> Void
+    private let onHotkeysChanged: () -> Void
 
     private var loginSwitch: NSSwitch!
     private var autoStartProxySwitch: NSSwitch!
     private var flushNetworkSwitch: NSSwitch!
+    private var autoFailoverSwitch: NSSwitch!
+    private var hotkeysSwitch: NSSwitch!
     private var ipv6ModePopup: NSPopUpButton!
     private var autoUpdatePopup: NSPopUpButton!
     private var speedStylePopup: NSPopUpButton!
@@ -114,11 +117,16 @@ final class SettingsWindowController: NSWindowController {
     private var kernelVersionLabel: NSTextField!
     private var kernelSpinner: NSProgressIndicator!
     private var kernelUpdateBtn: NSButton!
+    private var appVersionLabel: NSTextField!
+    private var appSpinner: NSProgressIndicator!
+    private var appUpdateBtn: NSButton!
     private var profileCountLabel: NSTextField!
 
     private var installedKernelVersion: String?
     private var availableKernelVersion: String?
     private var isKernelBusy = false
+    private var availableAppReleaseURL: URL?
+    private var isAppUpdateBusy = false
 
     init(
         onSettingsChanged: @escaping () -> Void,
@@ -130,7 +138,8 @@ final class SettingsWindowController: NSWindowController {
         onOpenConfigManager: @escaping () -> Void,
         isProxyConnected: @escaping () -> Bool,
         onKernelUpgraded: @escaping () -> Void,
-        onIPv6ModeChanged: @escaping () -> Void = {}
+        onIPv6ModeChanged: @escaping () -> Void = {},
+        onHotkeysChanged: @escaping () -> Void = {}
     ) {
         self.onSettingsChanged = onSettingsChanged
         self.onPreviewDemo = onPreviewDemo
@@ -142,6 +151,7 @@ final class SettingsWindowController: NSWindowController {
         self.isProxyConnected = isProxyConnected
         self.onKernelUpgraded = onKernelUpgraded
         self.onIPv6ModeChanged = onIPv6ModeChanged
+        self.onHotkeysChanged = onHotkeysChanged
 
         let window = NSWindow(
             contentRect: NSRect(x: 0, y: 0, width: 404, height: 472),
@@ -224,6 +234,16 @@ final class SettingsWindowController: NSWindowController {
         flushNetworkSwitch.target = self
         flushNetworkSwitch.action = #selector(flushNetworkChanged(_:))
 
+        autoFailoverSwitch = NSSwitch()
+        autoFailoverSwitch.controlSize = .small
+        autoFailoverSwitch.target = self
+        autoFailoverSwitch.action = #selector(autoFailoverChanged(_:))
+
+        hotkeysSwitch = NSSwitch()
+        hotkeysSwitch.controlSize = .small
+        hotkeysSwitch.target = self
+        hotkeysSwitch.action = #selector(hotkeysSwitchChanged(_:))
+
         ipv6ModePopup = NSPopUpButton()
         ipv6ModePopup.target = self
         ipv6ModePopup.action = #selector(ipv6ModeChanged(_:))
@@ -258,6 +278,10 @@ final class SettingsWindowController: NSWindowController {
             makeStyledRow(title: "启动时自动开启代理", control: autoStartProxySwitch),
             makeStyledDivider(),
             makeStyledRow(title: "网络切换时清理旧连接", control: flushNetworkSwitch),
+            makeStyledDivider(),
+            makeStyledRow(title: "节点故障自动切换", control: autoFailoverSwitch),
+            makeStyledDivider(),
+            makeStyledRow(title: "全局快捷键 ⌥⌘P / ⌥⌘D", control: hotkeysSwitch),
             makeStyledDivider(),
             makeStyledRow(title: "IPv6 策略", control: ipv6ModePopup),
             makeStyledDivider(),
@@ -303,6 +327,26 @@ final class SettingsWindowController: NSWindowController {
         rightVersion.alignment = .centerY
         rightVersion.spacing = 8
 
+        appVersionLabel = NSTextField(labelWithString: "")
+        appVersionLabel.font = NSFont.monospacedDigitSystemFont(ofSize: 12.0, weight: .regular)
+        appVersionLabel.textColor = .secondaryLabelColor
+
+        appSpinner = NSProgressIndicator()
+        appSpinner.style = .spinning
+        appSpinner.controlSize = .small
+        appSpinner.isDisplayedWhenStopped = false
+        appSpinner.translatesAutoresizingMaskIntoConstraints = false
+        appSpinner.widthAnchor.constraint(equalToConstant: 14).isActive = true
+        appSpinner.heightAnchor.constraint(equalToConstant: 14).isActive = true
+
+        appUpdateBtn = NSButton(title: "检查更新", target: self, action: #selector(appUpdateClicked(_:)))
+        appUpdateBtn.bezelStyle = .rounded
+
+        let rightAppVersion = NSStackView(views: [appVersionLabel, appSpinner, appUpdateBtn])
+        rightAppVersion.orientation = .horizontal
+        rightAppVersion.alignment = .centerY
+        rightAppVersion.spacing = 8
+
         profileCountLabel = NSTextField(labelWithString: "")
         profileCountLabel.font = NSFont.systemFont(ofSize: 12.5)
         profileCountLabel.textColor = .secondaryLabelColor
@@ -317,6 +361,8 @@ final class SettingsWindowController: NSWindowController {
             makeStyledRow(title: "原生内核服务", control: rightDaemon),
             makeStyledDivider(),
             makeStyledRow(title: "内核版本", control: rightVersion),
+            makeStyledDivider(),
+            makeStyledRow(title: "应用版本", control: rightAppVersion),
             makeStyledDivider(),
             makeStyledRow(title: "代理配置", control: rightCfg)
         ])
@@ -370,6 +416,8 @@ final class SettingsWindowController: NSWindowController {
         loginSwitch.state = isLoginItemEnabled() ? .on : .off
         autoStartProxySwitch.state = s.autoStartProxyOnLaunch ? .on : .off
         flushNetworkSwitch.state = s.flushOnNetworkChange ? .on : .off
+        autoFailoverSwitch.state = s.autoFailover ? .on : .off
+        hotkeysSwitch.state = s.globalHotkeysEnabled ? .on : .off
         if let idx = IPv6Mode.allCases.firstIndex(of: s.ipv6Mode) { ipv6ModePopup.selectItem(at: idx) }
         switch s.autoUpdateIntervalHours {
         case 12: autoUpdatePopup.selectItem(at: 1)
@@ -402,6 +450,12 @@ final class SettingsWindowController: NSWindowController {
                 kernelVersionLabel.textColor = .systemOrange
                 kernelUpdateBtn.title = "检查更新"
             }
+        }
+
+        if !isAppUpdateBusy && availableAppReleaseURL == nil {
+            appVersionLabel.stringValue = "v\(SingBoxBackend.shared.currentAppVersion())"
+            appVersionLabel.textColor = .secondaryLabelColor
+            appUpdateBtn.title = "检查更新"
         }
 
         let count = SingBoxBackend.shared.loadProfiles().count
@@ -456,6 +510,52 @@ final class SettingsWindowController: NSWindowController {
 
     @objc private func flushNetworkChanged(_ sender: NSSwitch) {
         AppSettings.shared.flushOnNetworkChange = (sender.state == .on)
+    }
+
+    @objc private func autoFailoverChanged(_ sender: NSSwitch) {
+        AppSettings.shared.autoFailover = (sender.state == .on)
+    }
+
+    @objc private func hotkeysSwitchChanged(_ sender: NSSwitch) {
+        AppSettings.shared.globalHotkeysEnabled = (sender.state == .on)
+        onHotkeysChanged()
+    }
+
+    @objc private func appUpdateClicked(_ sender: NSButton) {
+        guard !isAppUpdateBusy else { return }
+        if let url = availableAppReleaseURL {
+            NSWorkspace.shared.open(url)
+            return
+        }
+        isAppUpdateBusy = true
+        appUpdateBtn.isEnabled = false
+        appSpinner.startAnimation(nil)
+        appVersionLabel.stringValue = "正在检查…"
+        appVersionLabel.textColor = .secondaryLabelColor
+
+        SingBoxBackend.shared.checkAppUpdate(preferProxy: isProxyConnected()) { [weak self] cur, latest, hasUpdate, releaseURL, err in
+            guard let self = self else { return }
+            self.isAppUpdateBusy = false
+            self.appSpinner.stopAnimation(nil)
+            self.appUpdateBtn.isEnabled = true
+
+            if let err = err {
+                self.appVersionLabel.stringValue = err
+                self.appVersionLabel.textColor = .systemRed
+                return
+            }
+            if hasUpdate, let latest = latest {
+                self.availableAppReleaseURL = releaseURL
+                self.appVersionLabel.stringValue = "v\(cur) → v\(latest)"
+                self.appVersionLabel.textColor = .systemOrange
+                self.appUpdateBtn.title = "前往下载"
+            } else {
+                self.availableAppReleaseURL = nil
+                self.appVersionLabel.stringValue = "v\(cur) · 已是最新"
+                self.appVersionLabel.textColor = .systemGreen
+                self.appUpdateBtn.title = "检查更新"
+            }
+        }
     }
 
     @objc private func ipv6ModeChanged(_ sender: NSPopUpButton) {
@@ -571,6 +671,7 @@ final class ConfigManagerWindowController: NSWindowController {
     private var topSegment: NSSegmentedControl!
     private var profilesPane: NSStackView!
     private var rulesPane: NSStackView!
+    private var landingPane: NSStackView!
 
     private var listStack: NSStackView!
     private var modeSegment: NSSegmentedControl!
@@ -589,10 +690,35 @@ final class ConfigManagerWindowController: NSWindowController {
     // Custom rules tab controls
     private var directTextView: NSTextView!
     private var proxyTextView: NSTextView!
+    private var directAppsField: NSTextField!
+    private var proxyAppsField: NSTextField!
     private var rulesSpinner: NSProgressIndicator!
     private var rulesStatusLabel: NSTextField!
     private var saveRulesBtn: NSButton!
     private var isSavingRules = false
+
+    // AI landing chain tab controls
+    private var landingEnableSwitch: NSSwitch!
+    private var landingProtoPopup: NSPopUpButton!
+    private var landingServerField: NSTextField!
+    private var landingPortField: NSTextField!
+    private var landingUserRow: NSView!
+    private var landingUserField: NSTextField!
+    private var landingMethodRow: NSView!
+    private var landingMethodField: NSTextField!
+    private var landingPassRow: NSView!
+    private var landingPassField: NSSecureTextField!
+    private var landingUUIDRow: NSView!
+    private var landingUUIDField: NSTextField!
+    private var landingTLSRow: NSView!
+    private var landingTLSSwitch: NSSwitch!
+    private var landingSNIRow: NSView!
+    private var landingSNIField: NSTextField!
+    private var landingChainHintLabel: NSTextField!
+    private var landingSpinner: NSProgressIndicator!
+    private var landingStatusLabel: NSTextField!
+    private var saveLandingBtn: NSButton!
+    private var isSavingLanding = false
 
     private var selectedLocalFileURL: URL?
     private var isSubmitting = false
@@ -618,6 +744,7 @@ final class ConfigManagerWindowController: NSWindowController {
         buildUI()
         reloadList()
         reloadRulesFields()
+        reloadLandingFields()
         updateTopTab()
         updateAddFormMode()
     }
@@ -627,12 +754,13 @@ final class ConfigManagerWindowController: NSWindowController {
     func refreshList() {
         reloadList()
         reloadRulesFields()
+        reloadLandingFields()
     }
 
     private func buildUI() {
         guard let contentView = window?.contentView else { return }
 
-        topSegment = NSSegmentedControl(labels: ["配置列表", "自定义分流"], trackingMode: .selectOne, target: self, action: #selector(topTabChanged(_:)))
+        topSegment = NSSegmentedControl(labels: ["配置列表", "自定义分流", "AI 链式落地"], trackingMode: .selectOne, target: self, action: #selector(topTabChanged(_:)))
         topSegment.selectedSegment = 0
         topSegment.translatesAutoresizingMaskIntoConstraints = false
 
@@ -769,7 +897,7 @@ final class ConfigManagerWindowController: NSWindowController {
         directScroll.hasVerticalScroller = true
         directScroll.borderType = .bezelBorder
         directScroll.translatesAutoresizingMaskIntoConstraints = false
-        directScroll.heightAnchor.constraint(equalToConstant: 112).isActive = true
+        directScroll.heightAnchor.constraint(equalToConstant: 86).isActive = true
 
         directTextView = NSTextView()
         directTextView.isRichText = false
@@ -784,7 +912,7 @@ final class ConfigManagerWindowController: NSWindowController {
         proxyScroll.hasVerticalScroller = true
         proxyScroll.borderType = .bezelBorder
         proxyScroll.translatesAutoresizingMaskIntoConstraints = false
-        proxyScroll.heightAnchor.constraint(equalToConstant: 112).isActive = true
+        proxyScroll.heightAnchor.constraint(equalToConstant: 86).isActive = true
 
         proxyTextView = NSTextView()
         proxyTextView.isRichText = false
@@ -793,6 +921,35 @@ final class ConfigManagerWindowController: NSWindowController {
         proxyTextView.isAutomaticDashSubstitutionEnabled = false
         proxyTextView.autoresizingMask = [.width]
         proxyScroll.documentView = proxyTextView
+
+        let rSec3 = makeStyledSectionTitle("按应用进程分流 · 逗号分隔进程名")
+        directAppsField = NSTextField(string: "")
+        directAppsField.placeholderString = "例如 WeChat, TencentMeeting, Feishu"
+        directAppsField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        directAppsField.usesSingleLineMode = true
+        directAppsField.cell?.isScrollable = true
+        directAppsField.widthAnchor.constraint(equalToConstant: 248).isActive = true
+        let pickDirectAppBtn = NSButton(title: "选择…", target: self, action: #selector(pickDirectAppClicked(_:)))
+        pickDirectAppBtn.bezelStyle = .rounded
+        pickDirectAppBtn.controlSize = .small
+        let directAppCtrl = NSStackView(views: [directAppsField, pickDirectAppBtn])
+        directAppCtrl.orientation = .horizontal
+        directAppCtrl.alignment = .centerY
+        directAppCtrl.spacing = 6
+
+        proxyAppsField = NSTextField(string: "")
+        proxyAppsField.placeholderString = "例如 Cursor, claude"
+        proxyAppsField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        proxyAppsField.usesSingleLineMode = true
+        proxyAppsField.cell?.isScrollable = true
+        proxyAppsField.widthAnchor.constraint(equalToConstant: 248).isActive = true
+        let pickProxyAppBtn = NSButton(title: "选择…", target: self, action: #selector(pickProxyAppClicked(_:)))
+        pickProxyAppBtn.bezelStyle = .rounded
+        pickProxyAppBtn.controlSize = .small
+        let proxyAppCtrl = NSStackView(views: [proxyAppsField, pickProxyAppBtn])
+        proxyAppCtrl.orientation = .horizontal
+        proxyAppCtrl.alignment = .centerY
+        proxyAppCtrl.spacing = 6
 
         rulesSpinner = NSProgressIndicator()
         rulesSpinner.style = .spinning
@@ -806,13 +963,17 @@ final class ConfigManagerWindowController: NSWindowController {
         rulesStatusLabel.lineBreakMode = .byTruncatingTail
         rulesStatusLabel.translatesAutoresizingMaskIntoConstraints = false
 
+        let presetBtn = NSButton(title: "AI 研发预设", target: self, action: #selector(applyAIDevPresetClicked(_:)))
+        presetBtn.bezelStyle = .rounded
+        presetBtn.translatesAutoresizingMaskIntoConstraints = false
+
         saveRulesBtn = NSButton(title: "保存并生效", target: self, action: #selector(saveRulesClicked(_:)))
         saveRulesBtn.bezelStyle = .rounded
         saveRulesBtn.translatesAutoresizingMaskIntoConstraints = false
 
         let rulesFooter = NSView()
         rulesFooter.translatesAutoresizingMaskIntoConstraints = false
-        for v in [rulesSpinner!, rulesStatusLabel!, saveRulesBtn!] { rulesFooter.addSubview(v) }
+        for v in [rulesSpinner!, rulesStatusLabel!, presetBtn, saveRulesBtn!] { rulesFooter.addSubview(v) }
         NSLayoutConstraint.activate([
             rulesFooter.heightAnchor.constraint(equalToConstant: 28),
             rulesSpinner.leadingAnchor.constraint(equalTo: rulesFooter.leadingAnchor),
@@ -821,7 +982,9 @@ final class ConfigManagerWindowController: NSWindowController {
             rulesSpinner.heightAnchor.constraint(equalToConstant: 14),
             rulesStatusLabel.leadingAnchor.constraint(equalTo: rulesSpinner.trailingAnchor, constant: 6),
             rulesStatusLabel.centerYAnchor.constraint(equalTo: rulesFooter.centerYAnchor),
-            rulesStatusLabel.trailingAnchor.constraint(lessThanOrEqualTo: saveRulesBtn.leadingAnchor, constant: -8),
+            rulesStatusLabel.trailingAnchor.constraint(lessThanOrEqualTo: presetBtn.leadingAnchor, constant: -8),
+            presetBtn.trailingAnchor.constraint(equalTo: saveRulesBtn.leadingAnchor, constant: -8),
+            presetBtn.centerYAnchor.constraint(equalTo: rulesFooter.centerYAnchor),
             saveRulesBtn.trailingAnchor.constraint(equalTo: rulesFooter.trailingAnchor),
             saveRulesBtn.centerYAnchor.constraint(equalTo: rulesFooter.centerYAnchor)
         ])
@@ -833,6 +996,10 @@ final class ConfigManagerWindowController: NSWindowController {
             rSec2,
             proxyScroll,
             makeStyledDivider(),
+            rSec3,
+            makeStyledRow(title: "强制直连应用", control: directAppCtrl),
+            makeStyledRow(title: "强制代理应用", control: proxyAppCtrl),
+            makeStyledDivider(),
             rulesFooter
         ]))
 
@@ -843,7 +1010,118 @@ final class ConfigManagerWindowController: NSWindowController {
         rulesPane.translatesAutoresizingMaskIntoConstraints = false
         rulesCard.widthAnchor.constraint(equalTo: rulesPane.widthAnchor).isActive = true
 
-        let root = NSStackView(views: [topSegment, profilesPane, rulesPane])
+        // --- Pane 2: AI Landing Chain ---
+        landingEnableSwitch = NSSwitch()
+        landingEnableSwitch.controlSize = .small
+        landingEnableSwitch.target = self
+        landingEnableSwitch.action = #selector(landingFormChanged(_:))
+
+        landingProtoPopup = NSPopUpButton()
+        landingProtoPopup.target = self
+        landingProtoPopup.action = #selector(landingFormChanged(_:))
+        for p in LandingProtocol.allCases { landingProtoPopup.addItem(withTitle: p.displayName) }
+        landingProtoPopup.widthAnchor.constraint(equalToConstant: 180).isActive = true
+
+        func makeLandingField(_ placeholder: String, width: CGFloat = 290) -> NSTextField {
+            let tf = NSTextField(string: "")
+            tf.placeholderString = placeholder
+            tf.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+            tf.usesSingleLineMode = true
+            tf.cell?.isScrollable = true
+            tf.widthAnchor.constraint(equalToConstant: width).isActive = true
+            return tf
+        }
+
+        landingServerField = makeLandingField("例如 203.0.113.10 或 vps.example.com")
+        landingPortField = makeLandingField("1080", width: 120)
+        landingUserField = makeLandingField("可选")
+        landingMethodField = makeLandingField("aes-256-gcm")
+
+        landingPassField = NSSecureTextField(string: "")
+        landingPassField.placeholderString = "输入密码"
+        landingPassField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
+        landingPassField.usesSingleLineMode = true
+        landingPassField.cell?.isScrollable = true
+        landingPassField.widthAnchor.constraint(equalToConstant: 290).isActive = true
+
+        landingUUIDField = makeLandingField("xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx")
+
+        landingTLSSwitch = NSSwitch()
+        landingTLSSwitch.controlSize = .small
+        landingTLSSwitch.target = self
+        landingTLSSwitch.action = #selector(landingFormChanged(_:))
+
+        landingSNIField = makeLandingField("留空默认使用服务器地址")
+
+        landingUserRow = makeStyledRow(title: "用户名", control: landingUserField)
+        landingMethodRow = makeStyledRow(title: "加密方式", control: landingMethodField)
+        landingPassRow = makeStyledRow(title: "密码", control: landingPassField)
+        landingUUIDRow = makeStyledRow(title: "UUID", control: landingUUIDField)
+        landingTLSRow = makeStyledRow(title: "启用 TLS", control: landingTLSSwitch)
+        landingSNIRow = makeStyledRow(title: "SNI 域名", control: landingSNIField)
+
+        landingChainHintLabel = NSTextField(labelWithString: "转发链路：本机 → 当前代理中转 → 干净落地 IP → AI 平台")
+        landingChainHintLabel.font = NSFont.systemFont(ofSize: 11.5)
+        landingChainHintLabel.textColor = .secondaryLabelColor
+        landingChainHintLabel.lineBreakMode = .byTruncatingTail
+
+        landingSpinner = NSProgressIndicator()
+        landingSpinner.style = .spinning
+        landingSpinner.controlSize = .small
+        landingSpinner.isDisplayedWhenStopped = false
+        landingSpinner.translatesAutoresizingMaskIntoConstraints = false
+
+        landingStatusLabel = NSTextField(labelWithString: "仅作用于 AI 网站分组，不影响日常网页与下载")
+        landingStatusLabel.font = NSFont.systemFont(ofSize: 12)
+        landingStatusLabel.textColor = .secondaryLabelColor
+        landingStatusLabel.lineBreakMode = .byTruncatingTail
+        landingStatusLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        saveLandingBtn = NSButton(title: "保存并生效", target: self, action: #selector(saveLandingClicked(_:)))
+        saveLandingBtn.bezelStyle = .rounded
+        saveLandingBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        let landingFooter = NSView()
+        landingFooter.translatesAutoresizingMaskIntoConstraints = false
+        for v in [landingSpinner!, landingStatusLabel!, saveLandingBtn!] { landingFooter.addSubview(v) }
+        NSLayoutConstraint.activate([
+            landingFooter.heightAnchor.constraint(equalToConstant: 28),
+            landingSpinner.leadingAnchor.constraint(equalTo: landingFooter.leadingAnchor),
+            landingSpinner.centerYAnchor.constraint(equalTo: landingFooter.centerYAnchor),
+            landingSpinner.widthAnchor.constraint(equalToConstant: 14),
+            landingSpinner.heightAnchor.constraint(equalToConstant: 14),
+            landingStatusLabel.leadingAnchor.constraint(equalTo: landingSpinner.trailingAnchor, constant: 6),
+            landingStatusLabel.centerYAnchor.constraint(equalTo: landingFooter.centerYAnchor),
+            landingStatusLabel.trailingAnchor.constraint(lessThanOrEqualTo: saveLandingBtn.leadingAnchor, constant: -8),
+            saveLandingBtn.trailingAnchor.constraint(equalTo: landingFooter.trailingAnchor),
+            saveLandingBtn.centerYAnchor.constraint(equalTo: landingFooter.centerYAnchor)
+        ])
+
+        let landingCard = makeStyledCard(wrapping: makeStyledVerticalList([
+            makeStyledRow(title: "启用 AI 链式落地", control: landingEnableSwitch),
+            makeStyledDivider(),
+            makeStyledRow(title: "落地协议", control: landingProtoPopup),
+            makeStyledRow(title: "服务器地址", control: landingServerField),
+            makeStyledRow(title: "端口", control: landingPortField),
+            landingUserRow,
+            landingMethodRow,
+            landingPassRow,
+            landingUUIDRow,
+            landingTLSRow,
+            landingSNIRow,
+            makeStyledDivider(),
+            landingChainHintLabel,
+            landingFooter
+        ]))
+
+        landingPane = NSStackView(views: [landingCard])
+        landingPane.orientation = .vertical
+        landingPane.alignment = .leading
+        landingPane.spacing = 10
+        landingPane.translatesAutoresizingMaskIntoConstraints = false
+        landingCard.widthAnchor.constraint(equalTo: landingPane.widthAnchor).isActive = true
+
+        let root = NSStackView(views: [topSegment, profilesPane, rulesPane, landingPane])
         root.orientation = .vertical
         root.alignment = .leading
         root.spacing = 12
@@ -855,14 +1133,16 @@ final class ConfigManagerWindowController: NSWindowController {
             root.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 18),
             root.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -18),
             profilesPane.widthAnchor.constraint(equalTo: root.widthAnchor),
-            rulesPane.widthAnchor.constraint(equalTo: root.widthAnchor)
+            rulesPane.widthAnchor.constraint(equalTo: root.widthAnchor),
+            landingPane.widthAnchor.constraint(equalTo: root.widthAnchor)
         ])
     }
 
     private func updateTopTab() {
-        let isProfiles = (topSegment.selectedSegment == 0)
-        profilesPane.isHidden = !isProfiles
-        rulesPane.isHidden = isProfiles
+        let seg = topSegment.selectedSegment
+        profilesPane.isHidden = (seg != 0)
+        rulesPane.isHidden = (seg != 1)
+        landingPane.isHidden = (seg != 2)
         resizeWindowToFit()
     }
 
@@ -873,6 +1153,58 @@ final class ConfigManagerWindowController: NSWindowController {
     private func reloadRulesFields() {
         directTextView.string = AppSettings.shared.customDirectDomains.joined(separator: "\n")
         proxyTextView.string = AppSettings.shared.customProxyDomains.joined(separator: "\n")
+        directAppsField.stringValue = AppSettings.shared.customDirectApps.joined(separator: ", ")
+        proxyAppsField.stringValue = AppSettings.shared.customProxyApps.joined(separator: ", ")
+    }
+
+    private func parseProcessNames(_ raw: String) -> [String] {
+        var seen = Set<String>()
+        var out: [String] = []
+        let seps = CharacterSet.newlines.union(CharacterSet(charactersIn: ",;"))
+        for token in raw.components(separatedBy: seps) {
+            let p = token.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !p.isEmpty && !seen.contains(p) {
+                seen.insert(p)
+                out.append(p)
+            }
+        }
+        return out
+    }
+
+    private func pickAppExecutableName(completion: (String?) -> Void) {
+        let panel = NSOpenPanel()
+        panel.title = "选择应用程序"
+        panel.directoryURL = URL(fileURLWithPath: "/Applications")
+        panel.allowedContentTypes = [.applicationBundle]
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        guard panel.runModal() == .OK, let url = panel.url else {
+            completion(nil)
+            return
+        }
+        if let bundle = Bundle(url: url),
+           let exec = bundle.infoDictionary?["CFBundleExecutable"] as? String,
+           !exec.isEmpty {
+            completion(exec)
+        } else {
+            completion(url.deletingPathExtension().lastPathComponent)
+        }
+    }
+
+    @objc private func pickDirectAppClicked(_ sender: NSButton) {
+        pickAppExecutableName { name in
+            guard let name = name else { return }
+            let merged = parseProcessNames(directAppsField.stringValue + ", " + name)
+            directAppsField.stringValue = merged.joined(separator: ", ")
+        }
+    }
+
+    @objc private func pickProxyAppClicked(_ sender: NSButton) {
+        pickAppExecutableName { name in
+            guard let name = name else { return }
+            let merged = parseProcessNames(proxyAppsField.stringValue + ", " + name)
+            proxyAppsField.stringValue = merged.joined(separator: ", ")
+        }
     }
 
     private func parseDomains(_ raw: String) -> [String] {
@@ -893,17 +1225,112 @@ final class ConfigManagerWindowController: NSWindowController {
         return out
     }
 
+    @objc private func applyAIDevPresetClicked(_ sender: NSButton) {
+        let presetDirect = ["deepseek.com", "moonshot.cn", "bigmodel.cn", "volcengine.com", "feishu.cn"]
+        let presetProxy = ["anthropic.com", "claude.ai", "openai.com", "chatgpt.com", "github.com", "huggingface.co"]
+        let presetDirectApps = ["WeChat", "TencentMeeting", "Feishu"]
+        let mergedDirect = parseDomains(directTextView.string + "\n" + presetDirect.joined(separator: "\n"))
+        let mergedProxy = parseDomains(proxyTextView.string + "\n" + presetProxy.joined(separator: "\n"))
+        let mergedDirectApps = parseProcessNames(directAppsField.stringValue + ", " + presetDirectApps.joined(separator: ", "))
+        directTextView.string = mergedDirect.joined(separator: "\n")
+        proxyTextView.string = mergedProxy.joined(separator: "\n")
+        directAppsField.stringValue = mergedDirectApps.joined(separator: ", ")
+        rulesStatusLabel.stringValue = "已填入 AI 研发分流预设，点击「保存并生效」应用"
+        rulesStatusLabel.textColor = .secondaryLabelColor
+    }
+
+    private func reloadLandingFields() {
+        let c = AppSettings.shared.landingProxy
+        landingEnableSwitch.state = c.enabled ? .on : .off
+        if let idx = LandingProtocol.allCases.firstIndex(of: c.proto) {
+            landingProtoPopup.selectItem(at: idx)
+        }
+        landingServerField.stringValue = c.server
+        landingPortField.stringValue = c.port > 0 ? "\(c.port)" : ""
+        landingUserField.stringValue = c.username
+        landingMethodField.stringValue = c.method.isEmpty ? "aes-256-gcm" : c.method
+        landingPassField.stringValue = c.password
+        landingUUIDField.stringValue = c.uuid
+        landingTLSSwitch.state = c.tlsEnabled ? .on : .off
+        landingSNIField.stringValue = c.sni
+        updateLandingFieldVisibility()
+    }
+
+    private func updateLandingFieldVisibility() {
+        let idx = max(0, landingProtoPopup.indexOfSelectedItem)
+        let proto = idx < LandingProtocol.allCases.count ? LandingProtocol.allCases[idx] : .socks5
+        let isSocksOrHTTP = (proto == .socks5 || proto == .http)
+        let isSS = (proto == .shadowsocks)
+        let isVLESS = (proto == .vless)
+        let supportsTLS = (proto == .http || proto == .vless)
+
+        landingUserRow.isHidden = !isSocksOrHTTP
+        landingMethodRow.isHidden = !isSS
+        landingPassRow.isHidden = !(isSocksOrHTTP || isSS)
+        landingUUIDRow.isHidden = !isVLESS
+        landingTLSRow.isHidden = !supportsTLS
+        landingSNIRow.isHidden = !(supportsTLS && landingTLSSwitch.state == .on)
+        resizeWindowToFit()
+    }
+
+    @objc private func landingFormChanged(_ sender: Any) {
+        updateLandingFieldVisibility()
+    }
+
+    @objc private func saveLandingClicked(_ sender: NSButton) {
+        guard !isSavingLanding else { return }
+        let idx = max(0, landingProtoPopup.indexOfSelectedItem)
+        let proto = idx < LandingProtocol.allCases.count ? LandingProtocol.allCases[idx] : .socks5
+        let cfg = LandingProxyConfig(
+            enabled: landingEnableSwitch.state == .on,
+            proto: proto,
+            server: landingServerField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            port: Int(landingPortField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)) ?? 0,
+            username: landingUserField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            password: landingPassField.stringValue,
+            method: landingMethodField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            uuid: landingUUIDField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines),
+            tlsEnabled: landingTLSSwitch.state == .on,
+            sni: landingSNIField.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)
+        )
+
+        isSavingLanding = true
+        saveLandingBtn.isEnabled = false
+        landingSpinner.startAnimation(nil)
+        landingStatusLabel.stringValue = "正在校验并应用链式配置…"
+        landingStatusLabel.textColor = .secondaryLabelColor
+
+        SingBoxBackend.shared.saveAndValidateLandingProxy(cfg) { [weak self] ok, msg in
+            guard let self = self else { return }
+            self.isSavingLanding = false
+            self.landingSpinner.stopAnimation(nil)
+            self.saveLandingBtn.isEnabled = true
+            self.landingStatusLabel.stringValue = msg
+            self.landingStatusLabel.textColor = ok ? .systemGreen : .systemRed
+            if ok {
+                self.onProfilesChanged(true)
+            }
+        }
+    }
+
     @objc private func saveRulesClicked(_ sender: NSButton) {
         guard !isSavingRules else { return }
         let direct = parseDomains(directTextView.string)
         let proxy = parseDomains(proxyTextView.string)
+        let directApps = parseProcessNames(directAppsField.stringValue)
+        let proxyApps = parseProcessNames(proxyAppsField.stringValue)
         isSavingRules = true
         saveRulesBtn.isEnabled = false
         rulesSpinner.startAnimation(nil)
         rulesStatusLabel.stringValue = "正在校验并应用规则…"
         rulesStatusLabel.textColor = .secondaryLabelColor
 
-        SingBoxBackend.shared.saveAndApplyCustomRules(directDomains: direct, proxyDomains: proxy) { [weak self] ok, msg in
+        SingBoxBackend.shared.saveAndApplyCustomRules(
+            directDomains: direct,
+            proxyDomains: proxy,
+            directApps: directApps,
+            proxyApps: proxyApps
+        ) { [weak self] ok, msg in
             guard let self = self else { return }
             self.isSavingRules = false
             self.rulesSpinner.stopAnimation(nil)

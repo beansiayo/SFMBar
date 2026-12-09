@@ -93,6 +93,49 @@ enum IPv6Mode: String, CaseIterable {
     }
 }
 
+enum LandingProtocol: String, Codable, CaseIterable {
+    case socks5 = "socks"
+    case http = "http"
+    case shadowsocks = "shadowsocks"
+    case vless = "vless"
+
+    var displayName: String {
+        switch self {
+        case .socks5: return "SOCKS5"
+        case .http: return "HTTP"
+        case .shadowsocks: return "Shadowsocks"
+        case .vless: return "VLESS"
+        }
+    }
+}
+
+struct LandingProxyConfig: Codable, Equatable {
+    var enabled: Bool = false
+    var proto: LandingProtocol = .socks5
+    var server: String = ""
+    var port: Int = 1080
+    var username: String = ""
+    var password: String = ""
+    var method: String = "aes-256-gcm"
+    var uuid: String = ""
+    var tlsEnabled: Bool = true
+    var sni: String = ""
+
+    var isValidEndpoint: Bool {
+        let host = server.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !host.isEmpty, port > 0, port <= 65535 else { return false }
+        switch proto {
+        case .socks5, .http:
+            return true
+        case .shadowsocks:
+            return !method.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+                && !password.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        case .vless:
+            return !uuid.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
+    }
+}
+
 final class AppSettings {
     static let shared = AppSettings()
     private let defaults = UserDefaults.standard
@@ -167,6 +210,31 @@ final class AppSettings {
         set { defaults.set(newValue.rawValue, forKey: "ipv6Mode") }
     }
 
+    var autoFailover: Bool {
+        get { defaults.object(forKey: "autoFailover") == nil ? true : defaults.bool(forKey: "autoFailover") }
+        set { defaults.set(newValue, forKey: "autoFailover") }
+    }
+
+    var globalHotkeysEnabled: Bool {
+        get { defaults.object(forKey: "globalHotkeysEnabled") == nil ? true : defaults.bool(forKey: "globalHotkeysEnabled") }
+        set { defaults.set(newValue, forKey: "globalHotkeysEnabled") }
+    }
+
+    var landingProxy: LandingProxyConfig {
+        get {
+            guard let data = defaults.data(forKey: "landingProxyConfig"),
+                  let cfg = try? JSONDecoder().decode(LandingProxyConfig.self, from: data) else {
+                return LandingProxyConfig()
+            }
+            return cfg
+        }
+        set {
+            if let data = try? JSONEncoder().encode(newValue) {
+                defaults.set(data, forKey: "landingProxyConfig")
+            }
+        }
+    }
+
     var speedTestURL: String {
         get { defaults.string(forKey: "speedTestURL") ?? "http://cp.cloudflare.com/generate_204" }
         set { defaults.set(newValue, forKey: "speedTestURL") }
@@ -190,6 +258,26 @@ final class AppSettings {
     var lastAppliedProxyDomains: [String] {
         get { defaults.stringArray(forKey: "lastAppliedProxyDomains") ?? [] }
         set { defaults.set(newValue, forKey: "lastAppliedProxyDomains") }
+    }
+
+    var customDirectApps: [String] {
+        get { defaults.stringArray(forKey: "customDirectApps") ?? [] }
+        set { defaults.set(newValue, forKey: "customDirectApps") }
+    }
+
+    var customProxyApps: [String] {
+        get { defaults.stringArray(forKey: "customProxyApps") ?? [] }
+        set { defaults.set(newValue, forKey: "customProxyApps") }
+    }
+
+    var lastAppliedDirectApps: [String] {
+        get { defaults.stringArray(forKey: "lastAppliedDirectApps") ?? [] }
+        set { defaults.set(newValue, forKey: "lastAppliedDirectApps") }
+    }
+
+    var lastAppliedProxyApps: [String] {
+        get { defaults.stringArray(forKey: "lastAppliedProxyApps") ?? [] }
+        set { defaults.set(newValue, forKey: "lastAppliedProxyApps") }
     }
 
     func cachedUsage(for url: String) -> SubscriptionUsageInfo? {

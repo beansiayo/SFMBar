@@ -44,6 +44,7 @@ SWIFT_FLAGS=(
   -O
   -swift-version 5
   -framework Cocoa
+  -framework Carbon
   -framework UniformTypeIdentifiers
   -framework Network
   -framework UserNotifications

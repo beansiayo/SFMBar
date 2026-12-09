@@ -43,12 +43,34 @@ jobs:
           SHAFILE="${ARCHIVE}.sha256"
           SHA="$(awk '{print $1}' "$SHAFILE")"
 
+          cat > dist/sfmbar.rb <<CASKEOF
+          cask "sfmbar" do
+            version "${RELEASE_VERSION}"
+            sha256 "${SHA}"
+
+            url "https://github.com/${GITHUB_REPOSITORY}/releases/download/v#{version}/SFMBar-#{version}-macos-universal.zip"
+            name "SFMBar"
+            desc "Minimalist native macOS menu bar client for sing-box"
+            homepage "https://github.com/${GITHUB_REPOSITORY}"
+
+            depends_on macos: ">= :ventura"
+            depends_on formula: "sing-box"
+
+            app "SFMBar.app"
+
+            zap trash: [
+              "~/Library/Application Support/SFMBar",
+              "~/Library/Preferences/io.sfmbar.app.plist",
+            ]
+          end
+          CASKEOF
+
           cat > /tmp/release_notes.md <<EOF
           ## SFMBar ${RELEASE_TAG}
 
           Universal binary for **macOS 13+** (Apple Silicon & Intel).
 
-          ### 安装说明
+          ### 安装说明 / Installation
           1. 下载 \`SFMBar-${RELEASE_VERSION}-macos-universal.zip\`，解压后将 \`SFMBar.app\` 拖入 \`/Applications\`（或 \`~/Applications\`）；
           2. 本应用暂未做 Apple 开发者公证，如首次打开提示「无法验证开发者」，在终端执行以下命令即可放行：
              \`\`\`bash
@@ -65,6 +87,7 @@ jobs:
           gh release create "${RELEASE_TAG}" \
             "${ARCHIVE}" \
             "${SHAFILE}" \
+            "dist/sfmbar.rb" \
             --title "SFMBar ${RELEASE_TAG}" \
             --notes-file /tmp/release_notes.md \
             --generate-notes

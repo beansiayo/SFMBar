@@ -1,7 +1,83 @@
+import Carbon.HIToolbox
 import Cocoa
 import Foundation
 import Network
 import UserNotifications
+
+// MARK: - Native Carbon Global Hotkeys (Zero Accessibility Permissions Required)
+
+final class GlobalHotKeyManager {
+    private var eventHandlerRef: EventHandlerRef?
+    private var hotKeyRefs: [EventHotKeyRef] = []
+    private var handlers: [UInt32: () -> Void] = [:]
+    private let signature: OSType = 0x53464D42 // "SFMB"
+
+    func registerAll(onToggleProxy: @escaping () -> Void, onOpenDiagnostics: @escaping () -> Void) {
+        unregisterAll()
+        handlers[1] = onToggleProxy
+        handlers[2] = onOpenDiagnostics
+
+        var eventSpec = EventTypeSpec(
+            eventClass: OSType(kEventClassKeyboard),
+            eventKind: UInt32(kEventHotKeyPressed)
+        )
+        let selfPtr = Unmanaged.passUnretained(self).toOpaque()
+        InstallEventHandler(
+            GetApplicationEventTarget(),
+            { _, eventRef, userData -> OSStatus in
+                guard let userData = userData, let eventRef = eventRef else { return noErr }
+                let mgr = Unmanaged<GlobalHotKeyManager>.fromOpaque(userData).takeUnretainedValue()
+                var hotKeyID = EventHotKeyID()
+                let status = GetEventParameter(
+                    eventRef,
+                    EventParamName(kEventParamDirectObject),
+                    EventParamType(typeEventHotKeyID),
+                    nil,
+                    MemoryLayout<EventHotKeyID>.size,
+                    nil,
+                    &hotKeyID
+                )
+                if status == noErr, hotKeyID.signature == mgr.signature, let action = mgr.handlers[hotKeyID.id] {
+                    DispatchQueue.main.async { action() }
+                }
+                return noErr
+            },
+            1,
+            &eventSpec,
+            selfPtr,
+            &eventHandlerRef
+        )
+
+        let modifiers = UInt32(optionKey | cmdKey)
+        registerOne(id: 1, keyCode: UInt32(kVK_ANSI_P), modifiers: modifiers)
+        registerOne(id: 2, keyCode: UInt32(kVK_ANSI_D), modifiers: modifiers)
+    }
+
+    private func registerOne(id: UInt32, keyCode: UInt32, modifiers: UInt32) {
+        var ref: EventHotKeyRef?
+        let hkID = EventHotKeyID(signature: signature, id: id)
+        if RegisterEventHotKey(keyCode, modifiers, hkID, GetApplicationEventTarget(), 0, &ref) == noErr,
+           let ref = ref {
+            hotKeyRefs.append(ref)
+        }
+    }
+
+    func unregisterAll() {
+        for ref in hotKeyRefs {
+            UnregisterEventHotKey(ref)
+        }
+        hotKeyRefs.removeAll()
+        if let h = eventHandlerRef {
+            RemoveEventHandler(h)
+            eventHandlerRef = nil
+        }
+        handlers.removeAll()
+    }
+
+    deinit {
+        unregisterAll()
+    }
+}
 
 // MARK: - Main AppDelegate
 
@@ -36,9 +112,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var timer: Timer?
     private var trafficTimer: Timer?
     private var autoUpdateTimer: Timer?
+    private var failoverTimer: Timer?
     private var blinkTimer: Timer?
     private var blinkPhase = false
     private var isAutoUpdatingSubs = false
+    private var isRunningFailover = false
     private var pathMonitor: NWPathMonitor?
     private let pathMonitorQueue = DispatchQueue(label: "io.sfmbar.netmonitor", qos: .utility)
     private var lastNetworkSignature: String?
@@ -57,6 +135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var settingsController: SettingsWindowController?
     private var configManagerController: ConfigManagerWindowController?
     private var diagnosticsController: DiagnosticsWindowController?
+    private let hotKeyManager = GlobalHotKeyManager()
     private lazy var spinnerFrames: [NSImage] = makeSpinnerFrames()
     private lazy var localAPISession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
@@ -90,6 +169,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         wsnc.addObserver(self, selector: #selector(handleSystemWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
 
         refreshActiveProfileCache()
+        syncGlobalHotKeys()
         startNetworkMonitor()
         startPollingTimers()
 
@@ -119,6 +199,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
             self?.runScheduledSubUpdateIfNeeded()
+        }
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        hotKeyManager.unregisterAll()
+    }
+
+    private func syncGlobalHotKeys() {
+        if AppSettings.shared.globalHotkeysEnabled {
+            hotKeyManager.registerAll(
+                onToggleProxy: { [weak self] in self?.toggleProxy() },
+                onOpenDiagnostics: { [weak self] in self?.openDiagnosticsWindow(tab: 0) }
+            )
+        } else {
+            hotKeyManager.unregisterAll()
         }
     }
 
@@ -201,6 +296,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         autoUpdT.tolerance = 120.0
         autoUpdateTimer = autoUpdT
+
+        let failoverT = Timer.scheduledTimer(withTimeInterval: 180.0, repeats: true) { [weak self] _ in
+            self?.runFailoverCheckIfNeeded()
+        }
+        failoverT.tolerance = 30.0
+        failoverTimer = failoverT
     }
 
     private func stopPollingTimers() {
@@ -210,6 +311,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         trafficTimer = nil
         autoUpdateTimer?.invalidate()
         autoUpdateTimer = nil
+        failoverTimer?.invalidate()
+        failoverTimer = nil
         stopBlinkTimer()
     }
 
@@ -247,6 +350,96 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             DispatchQueue.main.async {
                 self?.isAutoUpdatingSubs = false
                 self?.refreshActiveProfileCache()
+            }
+        }
+    }
+
+    /// Lightweight sticky failover: NEVER switches while the current node is healthy;
+    /// only switches after 2 consecutive probe failures on the active manual node.
+    private func runFailoverCheckIfNeeded() {
+        guard AppSettings.shared.autoFailover,
+              state.isConnected,
+              !isToggling,
+              !isScreenAsleep,
+              !isRunningFailover else { return }
+
+        isRunningFailover = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            defer {
+                DispatchQueue.main.async { self.isRunningFailover = false }
+            }
+
+            let snap = self.fetchStateSync(includeProxies: true)
+            guard snap.isConnected, !snap.selectors.isEmpty else { return }
+
+            // Watch primary proxy group (and AI group if distinct & manual)
+            var targets: [ProxyGroupInfo] = []
+            if let primary = snap.selectors.first(where: { $0.name.contains("节点选择") }) ?? snap.selectors.first {
+                targets.append(primary)
+            }
+            if let aiGrp = snap.selectors.first(where: { $0.name.uppercased().contains("AI") }),
+               !targets.contains(where: { $0.name == aiGrp.name }) {
+                targets.append(aiGrp)
+            }
+
+            let probeParam = AppSettings.shared.speedTestURL
+                .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204"
+            var allowed = CharacterSet.urlPathAllowed
+            allowed.remove(charactersIn: "/")
+
+            for grp in targets {
+                let current = grp.now
+                guard !current.isEmpty,
+                      current != "DIRECT",
+                      current != "REJECT",
+                      current != SingBoxBackend.aiLandingTag else { continue }
+                let curType = (snap.proxiesRaw[current]?["type"] as? String) ?? ""
+                if curType == "URLTest" || curType == "Selector" || curType == "Direct" { continue }
+
+                let encNode = current.addingPercentEncoding(withAllowedCharacters: allowed) ?? current
+                let probePath = "/proxies/\(encNode)/delay?url=\(probeParam)&timeout=3500"
+
+                // First probe
+                if let res1 = self.fetchJSONSync(path: probePath, timeout: 4.5),
+                   let d1 = res1["delay"] as? Int, d1 > 0 {
+                    continue
+                }
+                // Wait 3s and confirm second consecutive failure before switching
+                Thread.sleep(forTimeInterval: 3.0)
+                if let res2 = self.fetchJSONSync(path: probePath, timeout: 4.5),
+                   let d2 = res2["delay"] as? Int, d2 > 0 {
+                    continue
+                }
+
+                // Confirmed broken node -> probe group and switch to fastest healthy node
+                let encGrp = grp.name.addingPercentEncoding(withAllowedCharacters: allowed) ?? grp.name
+                guard let groupRes = self.fetchJSONSync(path: "/group/\(encGrp)/delay?url=\(probeParam)&timeout=3500", timeout: 5.0) else {
+                    continue
+                }
+                let isAIGroup = grp.name.uppercased().contains("AI")
+                var bestName: String?
+                var bestDelay = Int.max
+                for candidate in grp.all {
+                    if candidate == current || candidate == "DIRECT" || candidate == "REJECT" { continue }
+                    let cType = (snap.proxiesRaw[candidate]?["type"] as? String) ?? ""
+                    if cType == "Selector" || cType == "URLTest" || cType == "Direct" || cType == "Block" { continue }
+                    if isAIGroup {
+                        let up = candidate.uppercased()
+                        if up.contains("香港") || up.contains("HK") || candidate.contains("🇭🇰") { continue }
+                    }
+                    if let d = groupRes[candidate] as? Int, d > 0, d < bestDelay {
+                        bestDelay = d
+                        bestName = candidate
+                    }
+                }
+                guard let replacement = bestName else { continue }
+                self.sendAPIRequest(method: "PUT", path: "/proxies/\(encGrp)", body: ["name": replacement])
+                self.refreshStateAsync()
+                self.postSystemNotification(
+                    title: "SFMBar · 节点故障已自动切换",
+                    body: "\(self.cleanTitle(grp.name))已切至 \(replacement) · \(bestDelay)ms"
+                )
             }
         }
     }
@@ -346,6 +539,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                             _ = self.backend.syncActiveConfigFromSelected()
                         }
                     }
+                },
+                onHotkeysChanged: { [weak self] in
+                    self?.syncGlobalHotKeys()
                 }
             )
         } else {
@@ -1877,6 +2073,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         logItem.representedObject = MenuActionPayload(kind: "openLogs")
         sub.addItem(logItem)
 
+        let probeItem = NSMenuItem(title: "链路诊断…", action: #selector(handleMenuAction(_:)), keyEquivalent: "")
+        probeItem.target = self
+        probeItem.representedObject = MenuActionPayload(kind: "openProbe")
+        sub.addItem(probeItem)
+
         sub.addItem(.separator())
 
         let copyProxyItem = NSMenuItem(title: "复制终端代理命令", action: #selector(handleMenuAction(_:)), keyEquivalent: "")
@@ -1979,6 +2180,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             openDiagnosticsWindow(tab: 0)
         case "openLogs":
             openDiagnosticsWindow(tab: 1)
+        case "openProbe":
+            openDiagnosticsWindow(tab: 2)
         case "copyProxyCmd":
             copyTerminalProxyCommand()
         case "openSettings":

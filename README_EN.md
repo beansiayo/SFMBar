@@ -1,0 +1,136 @@
+<div align="center">
+
+<img src="docs/assets/icon.png" width="96" height="96" alt="SFMBar Icon" />
+
+# SFMBar
+
+**Minimalist native macOS menu bar client for `sing-box`**
+
+Pure Swift / AppKit · Zero Electron · Native `LaunchDaemon` · Universal (`arm64` + `x86_64`)
+
+<p>
+  <a href="README.md">中文</a> · <b>English</b>
+</p>
+
+<p>
+  <img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-111111?style=flat-square&logo=apple&logoColor=white" />
+  <img alt="Swift 5" src="https://img.shields.io/badge/Swift-5%20%C2%B7%20AppKit-F05138?style=flat-square&logo=swift&logoColor=white" />
+  <img alt="sing-box" src="https://img.shields.io/badge/Kernel-sing--box-0A84FF?style=flat-square" />
+  <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-34C759?style=flat-square" />
+</p>
+
+<p>
+  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#permissions--security">Permissions & Security</a> ·
+  <a href="#build--release">Build & Release</a>
+</p>
+
+<br />
+
+<img src="docs/screenshots/hero.png" width="880" alt="SFMBar Overview" />
+
+</div>
+
+<br />
+
+## Why SFMBar?
+
+| Native & Lightweight | Rock-Solid Stability | Thoughtfully Minimal |
+| :--- | :--- | :--- |
+| Written in pure Swift & AppKit with zero Electron or WebView overhead. Pauses polling on sleep; idles under `0.5%` CPU. | Manages Homebrew's native `sing-box` LaunchDaemon directly with ephemeral macOS DNS takeover and automatic restore—no hung tunnels or DNS leaks. | Fixed-width zero-jitter menu bar, native template icons for Light/Dark/unfocused dimming, and built for CLI & AI coding workflows. |
+
+---
+
+## Features
+
+- **Effortless Menu Bar & Global Hotkeys**: Left-click to toggle TUN proxy, right-click for a compact menu; native global shortcuts (`⌥⌘P` toggle proxy, `⌥⌘D` diagnostics) requiring zero Accessibility permissions; hover tooltip summarizes active profile, node, speed, and remaining quota.
+- **Appearance & Zero-Jitter Speed Meter**: 4 SF Symbol icon themes, 5 traffic activity indicators, and 7 fixed-width menu bar speed styles with a 3-second live preview.
+- **In-Place Latency Test & Sticky Failover**: Test group delays in place without closing the menu, pick the fastest node in one click, and enable sticky failover (keeps the same exit IP while healthy; switches automatically only after consecutive probe failures).
+- **Unified Profile & Quota Cards**: Add remote subscriptions, local JSON files, or pasted JSON (pre-validated with `sing-box check`); view remaining traffic, expiry date, usage progress bar, and manual refresh in one card, with 12h/24h silent auto-updates.
+- **Custom Domain/App Routing, AI Landing Chain & IPv6**: Manage forced direct/proxy domain suffixes and macOS app processes (`process_name`, with one-click `.app` picker and AI dev presets); route AI traffic through a clean landing chain (`Transit → SOCKS5 / HTTP / Shadowsocks / VLESS`); switch between 4 IPv6 modes with live reload.
+- **Live Connections, Domain Diagnostics & Exit Audit**: Search and close live connections, tail `sing-box.log`, copy terminal proxy commands, and run on-demand 5-step domain diagnostics or Exit IP & AI unlock checks (Claude / OpenAI / Gemini / GitHub)—plus in-app `sing-box` kernel and SFMBar update checks.
+
+---
+
+## Quick Start
+
+### Requirements
+
+- **macOS 13.0+** (Apple Silicon & Intel)
+- **[Homebrew](https://brew.sh)** (`sing-box` is installed automatically during daemon setup)
+
+### 1. Install SFMBar
+
+**Option A: Download Prebuilt Universal Binary (Recommended)**
+
+Download `SFMBar-*-macos-universal.zip` from [Releases](https://github.com/beansiayo/SFMBar/releases/latest), unzip, and drag `SFMBar.app` to `/Applications`.
+
+> SFMBar is not notarized by Apple. On first launch, clear quarantine via:
+> ```bash
+> xattr -dr com.apple.quarantine /Applications/SFMBar.app
+> ```
+
+**Option B: Build from Source**
+
+```bash
+git clone https://github.com/beansiayo/SFMBar.git
+cd SFMBar
+make install
+```
+
+### 2. Enable Native `sing-box` Daemon (One-Time Authorization)
+
+- **Via UI (Recommended)**: Right-click the menu bar icon → **「安装并开启原生内核…」** and confirm once.
+- **Via Terminal**: `make daemon-install`
+
+Import your remote subscription or local `sing-box` JSON via **「配置管理 → 添加与管理配置…」** and you are ready to go.
+
+---
+
+## Architecture
+
+```mermaid
+flowchart LR
+    UI["SFMBar.app<br/>Swift / AppKit"] -->|"HTTP 127.0.0.1:9090<br/>Clash API"| SB["sing-box<br/>LaunchDaemon"]
+    UI -->|"sudo -n sfmbar-ctl<br/>start / stop / restart"| CTL["/usr/local/libexec/sfmbar-ctl"]
+    CTL -->|"launchctl + scutil"| SB
+    UI -->|"Profiles & Cache"| DATA["~/Library/Application Support/SFMBar/"]
+    SB -->|"Loads active.json"| DATA
+```
+
+---
+
+## Permissions & Security
+
+Creating a TUN interface and system routes requires `root`. Following the principle of least privilege, `Scripts/install_daemon.sh` installs only 3 system files:
+
+| Path | Purpose |
+| :--- | :--- |
+| `/Library/LaunchDaemons/io.sfmbar.singbox.plist` | Native `sing-box` LaunchDaemon definition |
+| `/usr/local/libexec/sfmbar-ctl` | Root-owned minimal control script (`start` / `stop` / `restart` / `status`) |
+| `/etc/sudoers.d/sfmbar-singbox` | Passwordless `sudo` strictly scoped to `/usr/local/libexec/sfmbar-ctl` (validated via `visudo -cf`) |
+
+While the proxy is active, macOS system DNS is routed via volatile in-memory `scutil` state (`State:/Network/Service/io.sfmbar/DNS`) and automatically cleared on stop, kernel crash, uninstall, or reboot—never mutating persistent system network preferences.
+
+---
+
+## Build & Release
+
+```bash
+make build             # Build for host arch -> build/SFMBar.app
+make universal         # Build Universal (arm64 + x86_64) binary
+make install           # Build & launch ~/Applications/SFMBar.app
+make dist              # Package Universal .zip + SHA-256 checksum
+make daemon-install    # Install/reinstall native sing-box LaunchDaemon
+make daemon-uninstall  # Uninstall LaunchDaemon (preserves profiles)
+make clean             # Remove build/ and dist/
+```
+
+---
+
+## License
+
+- Powered by [SagerNet/sing-box](https://github.com/SagerNet/sing-box).
+- Released under the [MIT License](LICENSE).

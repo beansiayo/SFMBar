@@ -2,6 +2,18 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.0] - 2026-12-09
+
+### Added
+- **App / Process Routing (`按应用进程分流`)**: Force specific macOS apps or CLI processes direct or via proxy using native `sing-box` `process_name` rules, with a one-click `.app` bundle picker (`CFBundleExecutable`) and AI dev presets.
+- **Exit IP & AI Unlock Audit (`出口体检`)**: One-click check displaying real exit IP, geo/ASN attribution, and live reachability for Claude, OpenAI, Gemini, and GitHub APIs.
+- **On-Demand Domain Diagnostics (`链路诊断`)**: 5-step pipeline check (macOS DNS/FakeIP, kernel & active/landing nodes, node delay, TUN vs local mixed proxy HTTPS handshake timing, and root-cause verdict) with zero idle overhead.
+- **AI Landing Proxy Chain (`AI 链式落地`)**: Route AI platform traffic cleanly through `Local → Transit Node → Clean Landing IP` (supports SOCKS5, HTTP/HTTPS, Shadowsocks, VLESS) with automatic `sing-box check` validation and live reload.
+- **Sticky Node Failover (`节点故障自动切换`)**: Preserves IP stickiness while the active node is healthy; automatically switches to the fastest healthy node (excluding HK regions for AI groups) after 2 consecutive probe failures and posts a native notification.
+- **Native Global Hotkeys (`⌥⌘P` / `⌥⌘D`)**: Built with Carbon `RegisterEventHotKey` requiring zero Accessibility or Input Monitoring permissions.
+- **In-App Update Checker**: Check latest SFMBar GitHub Releases directly from Settings.
+- **Open-Source Packaging**: Added `README_EN.md`, Homebrew Cask formula (`Casks/sfmbar.rb`), and automatic Cask attachment in GitHub Releases.
+
 ## [1.0.0] - 2026-12-09
 
 ### Added

@@ -318,28 +318,180 @@ final class SingBoxBackend {
         guard FileManager.default.fileExists(atPath: src) else { return false }
         do {
             let rawData = try Data(contentsOf: URL(fileURLWithPath: src))
-            let mode = AppSettings.shared.ipv6Mode
-            var finalData = rawData
-            if var obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
-                var modified = false
-                if mode != .followConfig {
-                    obj = applyIPv6PolicyObject(obj, mode: mode)
-                    modified = true
-                }
-                if let patched = replaceLocalDNSForMacOSTUN(obj) {
-                    obj = patched
-                    modified = true
-                }
-                if modified,
-                   let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]),
-                   validateConfigData(encoded).ok {
-                    finalData = encoded
-                }
-            }
+            let finalData = buildEffectiveActiveConfigData(from: rawData) ?? rawData
             try finalData.write(to: URL(fileURLWithPath: activeConfigPath), options: .atomic)
             return true
         } catch {
             return false
+        }
+    }
+
+    func buildEffectiveActiveConfigData(
+        from rawData: Data,
+        ipv6Override: IPv6Mode? = nil,
+        landingOverride: LandingProxyConfig? = nil
+    ) -> Data? {
+        guard var obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+            return nil
+        }
+        let mode = ipv6Override ?? AppSettings.shared.ipv6Mode
+        let landing = landingOverride ?? AppSettings.shared.landingProxy
+        var modified = false
+
+        if mode != .followConfig {
+            obj = applyIPv6PolicyObject(obj, mode: mode)
+            modified = true
+        }
+        if landing.enabled && landing.isValidEndpoint {
+            obj = applyLandingProxyObject(obj, landing: landing)
+            modified = true
+        }
+        if let patched = replaceLocalDNSForMacOSTUN(obj) {
+            obj = patched
+            modified = true
+        }
+        guard modified else { return rawData }
+        guard let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]),
+              validateConfigData(encoded).ok else {
+            return nil
+        }
+        return encoded
+    }
+
+    static let aiLandingTag = "SFMBar-AI-Landing"
+
+    func applyLandingProxyObject(_ rawCfg: [String: Any], landing: LandingProxyConfig) -> [String: Any] {
+        guard landing.enabled && landing.isValidEndpoint,
+              var outbounds = rawCfg["outbounds"] as? [[String: Any]] else {
+            return rawCfg
+        }
+
+        // Remove previous injected landing outbound if present
+        outbounds.removeAll { ($0["tag"] as? String) == Self.aiLandingTag }
+
+        // Find primary transit selector to act as detour (Local -> Transit Node -> Clean Landing -> AI)
+        var transitTag: String?
+        if let exact = outbounds.first(where: {
+            ($0["type"] as? String) == "selector" && (($0["tag"] as? String)?.contains("节点选择") == true)
+        }) {
+            transitTag = exact["tag"] as? String
+        } else if let firstSel = outbounds.first(where: { ($0["type"] as? String) == "selector" }) {
+            transitTag = firstSel["tag"] as? String
+        }
+
+        let host = landing.server.trimmingCharacters(in: .whitespacesAndNewlines)
+        var landingOB: [String: Any] = [
+            "type": landing.proto.rawValue,
+            "tag": Self.aiLandingTag,
+            "server": host,
+            "server_port": landing.port
+        ]
+        if let detour = transitTag, !detour.isEmpty {
+            landingOB["detour"] = detour
+        }
+
+        switch landing.proto {
+        case .socks5:
+            landingOB["version"] = "5"
+            let u = landing.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let p = landing.password
+            if !u.isEmpty { landingOB["username"] = u }
+            if !p.isEmpty { landingOB["password"] = p }
+        case .http:
+            let u = landing.username.trimmingCharacters(in: .whitespacesAndNewlines)
+            let p = landing.password
+            if !u.isEmpty { landingOB["username"] = u }
+            if !p.isEmpty { landingOB["password"] = p }
+            if landing.tlsEnabled {
+                let sni = landing.sni.trimmingCharacters(in: .whitespacesAndNewlines)
+                landingOB["tls"] = [
+                    "enabled": true,
+                    "server_name": sni.isEmpty ? host : sni
+                ]
+            }
+        case .shadowsocks:
+            landingOB["method"] = landing.method.trimmingCharacters(in: .whitespacesAndNewlines)
+            landingOB["password"] = landing.password
+        case .vless:
+            landingOB["uuid"] = landing.uuid.trimmingCharacters(in: .whitespacesAndNewlines)
+            if landing.tlsEnabled {
+                let sni = landing.sni.trimmingCharacters(in: .whitespacesAndNewlines)
+                landingOB["tls"] = [
+                    "enabled": true,
+                    "server_name": sni.isEmpty ? host : sni
+                ]
+            }
+        }
+
+        outbounds.append(landingOB)
+
+        // Bind landing outbound as default in AI selector groups; also expose in primary selector
+        var boundToAIGroup = false
+        for i in 0..<outbounds.count {
+            guard (outbounds[i]["type"] as? String) == "selector",
+                  let tag = outbounds[i]["tag"] as? String,
+                  var list = outbounds[i]["outbounds"] as? [String] else { continue }
+            list.removeAll { $0 == Self.aiLandingTag }
+            let upper = tag.uppercased()
+            if upper.contains("AI") || upper.contains("OPENAI") || upper.contains("CLAUDE") || upper.contains("GPT") || upper.contains("GEMINI") {
+                list.insert(Self.aiLandingTag, at: 0)
+                outbounds[i]["outbounds"] = list
+                outbounds[i]["default"] = Self.aiLandingTag
+                boundToAIGroup = true
+            }
+        }
+        if !boundToAIGroup, let tTag = transitTag {
+            for i in 0..<outbounds.count {
+                if (outbounds[i]["tag"] as? String) == tTag,
+                   var list = outbounds[i]["outbounds"] as? [String] {
+                    list.removeAll { $0 == Self.aiLandingTag }
+                    list.append(Self.aiLandingTag)
+                    outbounds[i]["outbounds"] = list
+                    break
+                }
+            }
+        }
+
+        var cfg = rawCfg
+        cfg["outbounds"] = outbounds
+        return cfg
+    }
+
+    func saveAndValidateLandingProxy(
+        _ config: LandingProxyConfig,
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            if config.enabled && !config.isValidEndpoint {
+                DispatchQueue.main.async { completion(false, "请完整填写落地服务器地址、端口及认证信息") }
+                return
+            }
+
+            let profiles = self.loadProfiles()
+            if config.enabled,
+               let selected = profiles.first(where: { $0.isSelected }) ?? profiles.first,
+               let rawData = try? Data(contentsOf: URL(fileURLWithPath: self.configPath(for: selected))) {
+                guard let obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] else {
+                    DispatchQueue.main.async { completion(false, "读取当前配置失败") }
+                    return
+                }
+                let patched = self.applyLandingProxyObject(obj, landing: config)
+                guard let encoded = try? JSONSerialization.data(withJSONObject: patched, options: [.prettyPrinted]) else {
+                    DispatchQueue.main.async { completion(false, "生成链式配置失败") }
+                    return
+                }
+                let chk = self.validateConfigData(encoded)
+                guard chk.ok else {
+                    DispatchQueue.main.async { completion(false, chk.errorMessage ?? "sing-box 配置校验未通过") }
+                    return
+                }
+            }
+
+            AppSettings.shared.landingProxy = config
+            _ = self.syncActiveConfigFromSelected()
+            DispatchQueue.main.async {
+                completion(true, config.enabled ? "已保存并校验通过，AI 流量将经链式落地转发" : "已关闭 AI 链式落地")
+            }
         }
     }
 
@@ -573,13 +725,17 @@ final class SingBoxBackend {
             cfg["outbounds"] = outbounds
         }
 
-        // Inject user's custom direct & proxy domain overrides idempotently
+        // Inject user's custom direct & proxy domain + process overrides idempotently
         cfg = applyCustomRulesObject(
             cfg,
             directDomains: AppSettings.shared.customDirectDomains,
             proxyDomains: AppSettings.shared.customProxyDomains,
             prevDirect: AppSettings.shared.lastAppliedDirectDomains,
-            prevProxy: AppSettings.shared.lastAppliedProxyDomains
+            prevProxy: AppSettings.shared.lastAppliedProxyDomains,
+            directApps: AppSettings.shared.customDirectApps,
+            proxyApps: AppSettings.shared.customProxyApps,
+            prevDirectApps: AppSettings.shared.lastAppliedDirectApps,
+            prevProxyApps: AppSettings.shared.lastAppliedProxyApps
         )
 
         return try? JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted])
@@ -605,13 +761,21 @@ final class SingBoxBackend {
         directDomains: [String],
         proxyDomains: [String],
         prevDirect: [String],
-        prevProxy: [String]
+        prevProxy: [String],
+        directApps: [String] = [],
+        proxyApps: [String] = [],
+        prevDirectApps: [String] = [],
+        prevProxyApps: [String] = []
     ) -> [String: Any] {
         var cfg = rawCfg
         let oldDirectSet = Set(prevDirect)
         let oldProxySet = Set(prevProxy)
         let newDirectSet = Set(directDomains)
         let newProxySet = Set(proxyDomains)
+        let oldDirectAppSet = Set(prevDirectApps)
+        let oldProxyAppSet = Set(prevProxyApps)
+        let newDirectAppSet = Set(directApps)
+        let newProxyAppSet = Set(proxyApps)
 
         var primaryProxyTag = "🚀节点选择"
         if let outbounds = cfg["outbounds"] as? [[String: Any]] {
@@ -628,15 +792,25 @@ final class SingBoxBackend {
            var rules = route["rules"] as? [[String: Any]] {
             rules.removeAll { r in
                 guard (r["action"] as? String) == "route",
-                      let ds = r["domain_suffix"] as? [String],
                       let ob = r["outbound"] as? String,
                       r.count == 3 else { return false }
-                let s = Set(ds)
-                if ob == "DIRECT" && ((!oldDirectSet.isEmpty && s == oldDirectSet) || (!newDirectSet.isEmpty && s == newDirectSet)) {
-                    return true
+                if let ds = r["domain_suffix"] as? [String] {
+                    let s = Set(ds)
+                    if ob == "DIRECT" && ((!oldDirectSet.isEmpty && s == oldDirectSet) || (!newDirectSet.isEmpty && s == newDirectSet)) {
+                        return true
+                    }
+                    if ob == primaryProxyTag && ((!oldProxySet.isEmpty && s == oldProxySet) || (!newProxySet.isEmpty && s == newProxySet)) {
+                        return true
+                    }
                 }
-                if ob == primaryProxyTag && ((!oldProxySet.isEmpty && s == oldProxySet) || (!newProxySet.isEmpty && s == newProxySet)) {
-                    return true
+                if let ps = r["process_name"] as? [String] {
+                    let s = Set(ps)
+                    if ob == "DIRECT" && ((!oldDirectAppSet.isEmpty && s == oldDirectAppSet) || (!newDirectAppSet.isEmpty && s == newDirectAppSet)) {
+                        return true
+                    }
+                    if ob == primaryProxyTag && ((!oldProxyAppSet.isEmpty && s == oldProxyAppSet) || (!newProxyAppSet.isEmpty && s == newProxyAppSet)) {
+                        return true
+                    }
                 }
                 return false
             }
@@ -652,6 +826,12 @@ final class SingBoxBackend {
             }
 
             var toInsert: [[String: Any]] = []
+            if !directApps.isEmpty {
+                toInsert.append(["action": "route", "process_name": directApps, "outbound": "DIRECT"])
+            }
+            if !proxyApps.isEmpty {
+                toInsert.append(["action": "route", "process_name": proxyApps, "outbound": primaryProxyTag])
+            }
             if !directDomains.isEmpty {
                 toInsert.append(["action": "route", "domain_suffix": directDomains, "outbound": "DIRECT"])
             }
@@ -719,11 +899,15 @@ final class SingBoxBackend {
     func saveAndApplyCustomRules(
         directDomains: [String],
         proxyDomains: [String],
+        directApps: [String] = [],
+        proxyApps: [String] = [],
         completion: @escaping (Bool, String) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
             let prevDirect = AppSettings.shared.lastAppliedDirectDomains
             let prevProxy = AppSettings.shared.lastAppliedProxyDomains
+            let prevDirectApps = AppSettings.shared.lastAppliedDirectApps
+            let prevProxyApps = AppSettings.shared.lastAppliedProxyApps
             let profiles = self.loadProfiles()
 
             var updatedDatas: [(String, Data)] = []
@@ -736,7 +920,11 @@ final class SingBoxBackend {
                     directDomains: directDomains,
                     proxyDomains: proxyDomains,
                     prevDirect: prevDirect,
-                    prevProxy: prevProxy
+                    prevProxy: prevProxy,
+                    directApps: directApps,
+                    proxyApps: proxyApps,
+                    prevDirectApps: prevDirectApps,
+                    prevProxyApps: prevProxyApps
                 )
                 guard let outData = try? JSONSerialization.data(withJSONObject: patched, options: [.prettyPrinted]) else {
                     DispatchQueue.main.async { completion(false, "序列化配置失败") }
@@ -757,10 +945,58 @@ final class SingBoxBackend {
             AppSettings.shared.customProxyDomains = proxyDomains
             AppSettings.shared.lastAppliedDirectDomains = directDomains
             AppSettings.shared.lastAppliedProxyDomains = proxyDomains
+            AppSettings.shared.customDirectApps = directApps
+            AppSettings.shared.customProxyApps = proxyApps
+            AppSettings.shared.lastAppliedDirectApps = directApps
+            AppSettings.shared.lastAppliedProxyApps = proxyApps
             _ = self.syncActiveConfigFromSelected()
 
             DispatchQueue.main.async {
                 completion(true, "已保存并应用到全部配置")
+            }
+        }
+    }
+
+    func currentAppVersion() -> String {
+        (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
+    }
+
+    func checkAppUpdate(
+        preferProxy: Bool,
+        completion: @escaping (_ current: String, _ latest: String?, _ hasUpdate: Bool, _ releaseURL: URL?, _ error: String?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let current = self.currentAppVersion()
+            guard let apiURL = URL(string: "https://api.github.com/repos/beansiayo/SFMBar/releases/latest") else {
+                DispatchQueue.main.async { completion(current, nil, false, nil, "地址无效") }
+                return
+            }
+
+            let modes = preferProxy ? [true, false] : [false, true]
+            var latestTag: String?
+            var htmlURL: URL?
+
+            for useProxy in modes {
+                let res = self.performSubscriptionRequestSync(url: apiURL, method: "GET", useProxy: useProxy)
+                if let http = res.response, http.statusCode == 200,
+                   let data = res.data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let tag = obj["tag_name"] as? String, !tag.isEmpty {
+                    latestTag = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                    if let urlStr = obj["html_url"] as? String {
+                        htmlURL = URL(string: urlStr)
+                    }
+                    break
+                }
+            }
+
+            guard let latest = latestTag else {
+                DispatchQueue.main.async { completion(current, nil, false, nil, "检查失败") }
+                return
+            }
+            let hasUpdate = Self.compareSemVer(current, latest) < 0
+            DispatchQueue.main.async {
+                completion(current, latest, hasUpdate, htmlURL ?? URL(string: "https://github.com/beansiayo/SFMBar/releases/latest"), nil)
             }
         }
     }
