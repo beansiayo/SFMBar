@@ -827,7 +827,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 let reason = self.readLastKernelLogLine() ?? "请打开「连接与日志 → 内核日志」查看原因"
                 self.postSystemNotification(title: "SFMBar · 代理启动失败", body: reason)
             }
-            DispatchQueue.main.async {
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
                 self.state = newState
                 self.userExpectedConnected = newState.isConnected
                 self.isToggling = false
