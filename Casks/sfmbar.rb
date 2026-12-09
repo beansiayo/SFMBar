@@ -7,7 +7,7 @@ cask "sfmbar" do
   desc "Minimalist native macOS menu bar client for sing-box"
   homepage "https://github.com/beansiayo/SFMBar"
 
-  depends_on macos: ">= :ventura"
+  depends_on macos: :ventura
 
   app "SFMBar.app"
 
