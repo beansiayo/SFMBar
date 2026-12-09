@@ -1,0 +1,38 @@
+name: CI
+
+on:
+  push:
+    branches: [ main, master ]
+  pull_request:
+    branches: [ main, master ]
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify Swift toolchain
+        run: swiftc --version
+
+      - name: Build SFMBar.app
+        run: make build
+
+      - name: Verify bundle structure
+        run: |
+          test -x build/SFMBar.app/Contents/MacOS/SFMBar
+          test -f build/SFMBar.app/Contents/Info.plist
+          test -f build/SFMBar.app/Contents/Resources/AppIcon.icns
+          test -x build/SFMBar.app/Contents/Resources/install_daemon.sh
+          test -x build/SFMBar.app/Contents/Resources/uninstall_daemon.sh
+          codesign --verify --deep --strict build/SFMBar.app
+
+      - name: Package release archive
+        run: make dist
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SFMBar-macos
+          path: dist/*.zip

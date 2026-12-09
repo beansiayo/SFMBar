@@ -1,0 +1,1122 @@
+import Cocoa
+import Foundation
+
+// MARK: - Standalone Native sing-box Service & Profile Store
+
+final class SingBoxBackend {
+    static let shared = SingBoxBackend()
+
+    let appDir: String
+    let configsDir: String
+    let profilesFile: String
+    let activeConfigPath: String
+    let cacheDBPath: String
+    let logFilePath: String
+    let ctlPath = "/usr/local/libexec/sfmbar-ctl"
+    let proxyHost = "127.0.0.1"
+    let proxyPort = 7891
+
+    var installScriptPath: String {
+        if let bundled = Bundle.main.path(forResource: "install_daemon", ofType: "sh"),
+           FileManager.default.fileExists(atPath: bundled) {
+            return bundled
+        }
+        return FileManager.default.currentDirectoryPath + "/Scripts/install_daemon.sh"
+    }
+
+    var uninstallScriptPath: String {
+        if let bundled = Bundle.main.path(forResource: "uninstall_daemon", ofType: "sh"),
+           FileManager.default.fileExists(atPath: bundled) {
+            return bundled
+        }
+        return FileManager.default.currentDirectoryPath + "/Scripts/uninstall_daemon.sh"
+    }
+
+    private let lock = NSLock()
+
+    private init() {
+        let envDir = ProcessInfo.processInfo.environment["SFMBAR_DATA_DIR"]
+        let base = (envDir != nil && !envDir!.isEmpty)
+            ? envDir!
+            : (NSHomeDirectory() + "/Library/Application Support/SFMBar")
+        self.appDir = base
+        self.configsDir = base + "/configs"
+        self.profilesFile = base + "/profiles.json"
+        self.activeConfigPath = base + "/active.json"
+        self.cacheDBPath = base + "/cache.db"
+        self.logFilePath = base + "/sing-box.log"
+        try? FileManager.default.createDirectory(atPath: configsDir, withIntermediateDirectories: true)
+    }
+
+    var singBoxBinaryPath: String? {
+        for candidate in ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"] {
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    var brewBinaryPath: String? {
+        for candidate in ["/opt/homebrew/bin/brew", "/usr/local/bin/brew"] {
+            if FileManager.default.isExecutableFile(atPath: candidate) {
+                return candidate
+            }
+        }
+        return nil
+    }
+
+    func currentKernelVersion() -> String? {
+        guard let bin = singBoxBinaryPath else { return nil }
+        let res = runProcess(bin, args: ["version"])
+        guard res.status == 0 else { return nil }
+        let firstLine = res.stdout.split(separator: "\n").first.map(String.init) ?? ""
+        // Format: "sing-box version 1.14.8"
+        if let range = firstLine.range(of: "version ") {
+            let ver = firstLine[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+            if !ver.isEmpty { return ver }
+        }
+        return nil
+    }
+
+    static func compareSemVer(_ a: String, _ b: String) -> Int {
+        let parse: (String) -> [Int] = { s in
+            let core = s.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                .split(separator: "-").first.map(String.init) ?? s
+            return core.split(separator: ".").map { Int($0) ?? 0 }
+        }
+        let pa = parse(a), pb = parse(b)
+        let n = max(pa.count, pb.count)
+        for i in 0..<n {
+            let va = i < pa.count ? pa[i] : 0
+            let vb = i < pb.count ? pb[i] : 0
+            if va != vb { return va < vb ? -1 : 1 }
+        }
+        return 0
+    }
+
+    func checkKernelUpdate(
+        preferProxy: Bool,
+        completion: @escaping (_ current: String?, _ latest: String?, _ hasUpdate: Bool, _ error: String?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let current = self.currentKernelVersion()
+            guard let url = URL(string: "https://formulae.brew.sh/api/formula/sing-box.json") else {
+                DispatchQueue.main.async { completion(current, nil, false, "地址无效") }
+                return
+            }
+
+            let modes = preferProxy ? [true, false] : [false, true]
+            var latest: String?
+            for useProxy in modes {
+                let res = self.performSubscriptionRequestSync(url: url, method: "GET", useProxy: useProxy)
+                if let http = res.response, http.statusCode == 200,
+                   let data = res.data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let versions = obj["versions"] as? [String: Any],
+                   let stable = versions["stable"] as? String, !stable.isEmpty {
+                    latest = stable
+                    break
+                }
+            }
+
+            guard let latestVer = latest else {
+                DispatchQueue.main.async { completion(current, nil, false, "检查失败") }
+                return
+            }
+            let hasUpdate: Bool
+            if let cur = current {
+                hasUpdate = Self.compareSemVer(cur, latestVer) < 0
+            } else {
+                hasUpdate = true
+            }
+            DispatchQueue.main.async {
+                completion(current, latestVer, hasUpdate, nil)
+            }
+        }
+    }
+
+    func upgradeKernel(
+        preferProxy: Bool,
+        completion: @escaping (_ ok: Bool, _ message: String, _ newVersion: String?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let brew = self.brewBinaryPath else {
+                DispatchQueue.main.async { completion(false, "未找到 Homebrew", self.currentKernelVersion()) }
+                return
+            }
+
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: brew)
+            p.arguments = ["upgrade", "sing-box"]
+            var env = ProcessInfo.processInfo.environment
+            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+            if preferProxy {
+                let proxyURL = "http://\(self.proxyHost):\(self.proxyPort)"
+                env["http_proxy"] = proxyURL
+                env["https_proxy"] = proxyURL
+                env["all_proxy"] = "socks5://\(self.proxyHost):\(self.proxyPort)"
+            }
+            p.environment = env
+
+            let outPipe = Pipe()
+            let errPipe = Pipe()
+            p.standardOutput = outPipe
+            p.standardError = errPipe
+
+            do {
+                try p.run()
+                p.waitUntilExit()
+                let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                let newVer = self.currentKernelVersion()
+                if p.terminationStatus == 0 {
+                    DispatchQueue.main.async { completion(true, "已更新至 v\(newVer ?? "")", newVer) }
+                } else {
+                    let line = errStr.split(separator: "\n").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "更新失败"
+                    DispatchQueue.main.async { completion(false, line, newVer) }
+                }
+            } catch {
+                DispatchQueue.main.async { completion(false, error.localizedDescription, self.currentKernelVersion()) }
+            }
+        }
+    }
+
+    var isDaemonInstalled: Bool {
+        let fm = FileManager.default
+        return fm.isExecutableFile(atPath: ctlPath) &&
+               (fm.fileExists(atPath: "/Library/LaunchDaemons/io.sfmbar.singbox.plist") ||
+                fm.fileExists(atPath: "/etc/sudoers.d/sfmbar-singbox"))
+    }
+
+    // MARK: - Shell Helpers
+
+    @discardableResult
+    func runProcess(_ path: String, args: [String]) -> (status: Int32, stdout: String, stderr: String) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: path)
+        p.arguments = args
+        let outPipe = Pipe()
+        let errPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = errPipe
+        do {
+            try p.run()
+            p.waitUntilExit()
+            let outStr = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+            return (p.terminationStatus, outStr, errStr)
+        } catch {
+            return (-1, "", error.localizedDescription)
+        }
+    }
+
+    func ctl(_ action: String) -> (ok: Bool, output: String) {
+        guard isDaemonInstalled else {
+            return (false, "未安装原生内核服务")
+        }
+        let res = runProcess("/usr/bin/sudo", args: ["-n", ctlPath, action])
+        let combined = (res.stdout + "\n" + res.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
+        return (res.status == 0, combined)
+    }
+
+    func getDaemonStatus() -> String {
+        guard isDaemonInstalled else { return "Disconnected" }
+        let res = runProcess("/usr/bin/sudo", args: ["-n", ctlPath, "status"])
+        let out = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return out == "Connected" ? "Connected" : "Disconnected"
+    }
+
+    func installDaemonInteractively(completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let script = self.installScriptPath
+            guard FileManager.default.fileExists(atPath: script) else {
+                DispatchQueue.main.async { completion(false, "找不到内置安装脚本") }
+                return
+            }
+            self.syncActiveConfigFromSelected()
+
+            let escaped = script.replacingOccurrences(of: "\"", with: "\\\"")
+            let appleScript = "do shell script \"/bin/bash \\\"\(escaped)\\\"\" with administrator privileges"
+            let res = self.runProcess("/usr/bin/osascript", args: ["-e", appleScript])
+            DispatchQueue.main.async {
+                if res.status == 0 {
+                    completion(true, "原生内核服务已安装并启动")
+                } else {
+                    let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    completion(false, msg.isEmpty ? "授权取消或安装失败" : msg)
+                }
+            }
+        }
+    }
+
+    func uninstallDaemonInteractively(completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let script = self.uninstallScriptPath
+            guard FileManager.default.fileExists(atPath: script) else {
+                DispatchQueue.main.async { completion(false, "找不到内置卸载脚本") }
+                return
+            }
+            let escaped = script.replacingOccurrences(of: "\"", with: "\\\"")
+            let appleScript = "do shell script \"/bin/bash \\\"\(escaped)\\\"\" with administrator privileges"
+            let res = self.runProcess("/usr/bin/osascript", args: ["-e", appleScript])
+            DispatchQueue.main.async {
+                if res.status == 0 {
+                    completion(true, "已卸载原生内核服务")
+                } else {
+                    let msg = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    completion(false, msg.isEmpty ? "授权取消或卸载失败" : msg)
+                }
+            }
+        }
+    }
+
+    func parseUTCTimestamp(_ utcStr: String) -> Date? {
+        guard !utcStr.isEmpty else { return nil }
+        let inFmt = DateFormatter()
+        inFmt.locale = Locale(identifier: "en_US_POSIX")
+        inFmt.timeZone = TimeZone(secondsFromGMT: 0)
+        for pat in ["yyyy-MM-dd HH:mm:ss.SSS", "yyyy-MM-dd HH:mm:ss"] {
+            inFmt.dateFormat = pat
+            if let dt = inFmt.date(from: utcStr) { return dt }
+        }
+        return nil
+    }
+
+    // MARK: - Profile Storage
+
+    func loadProfiles() -> [ProfileEntry] {
+        lock.lock()
+        defer { lock.unlock() }
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: profilesFile)),
+              let list = try? JSONDecoder().decode([ProfileEntry].self, from: data) else {
+            return []
+        }
+        return list
+    }
+
+    func saveProfiles(_ list: [ProfileEntry]) {
+        lock.lock()
+        defer { lock.unlock() }
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+        if let data = try? encoder.encode(list) {
+            try? data.write(to: URL(fileURLWithPath: profilesFile), options: .atomic)
+        }
+    }
+
+    func configPath(for entry: ProfileEntry) -> String {
+        configsDir + "/" + entry.fileName
+    }
+
+    @discardableResult
+    func syncActiveConfigFromSelected() -> Bool {
+        let profiles = loadProfiles()
+        guard let selected = profiles.first(where: { $0.isSelected }) ?? profiles.first else {
+            return false
+        }
+        let src = configPath(for: selected)
+        guard FileManager.default.fileExists(atPath: src) else { return false }
+        do {
+            let rawData = try Data(contentsOf: URL(fileURLWithPath: src))
+            let mode = AppSettings.shared.ipv6Mode
+            var finalData = rawData
+            if var obj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any] {
+                var modified = false
+                if mode != .followConfig {
+                    obj = applyIPv6PolicyObject(obj, mode: mode)
+                    modified = true
+                }
+                if let patched = replaceLocalDNSForMacOSTUN(obj) {
+                    obj = patched
+                    modified = true
+                }
+                if modified,
+                   let encoded = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted]),
+                   validateConfigData(encoded).ok {
+                    finalData = encoded
+                }
+            }
+            try finalData.write(to: URL(fileURLWithPath: activeConfigPath), options: .atomic)
+            return true
+        } catch {
+            return false
+        }
+    }
+
+    /// Prevents DNS feedback loops on macOS when system mDNSResponder is pointed at TUN DNS (172.19.0.2):
+    /// replaces sing-box's cgo `local` DNS server (which calls mDNSResponder) with a direct UDP upstream IP.
+    private func replaceLocalDNSForMacOSTUN(_ rawCfg: [String: Any]) -> [String: Any]? {
+        guard var dns = rawCfg["dns"] as? [String: Any],
+              var servers = dns["servers"] as? [[String: Any]] else {
+            return nil
+        }
+        let hasLocal = servers.contains { ($0["type"] as? String) == "local" }
+        guard hasLocal else { return nil }
+
+        // Prefer a domestic/direct plain UDP DNS already configured in the profile (e.g. cn / 223.5.5.5),
+        // skipping overseas resolvers like 1.1.1.1 / 8.8.8.8 that may be blocked or slow for direct node resolution.
+        let overseasPublicDNS: Set<String> = ["1.1.1.1", "1.0.0.1", "8.8.8.8", "8.8.4.4", "9.9.9.9"]
+        var fallbackIP = "223.5.5.5"
+        if let cnUDP = servers.first(where: { s in
+            let tag = (s["tag"] as? String ?? "").lowercased()
+            let addr = s["server"] as? String ?? ""
+            return (s["type"] as? String) == "udp"
+                && (s["detour"] as? String ?? "").isEmpty
+                && !addr.isEmpty && addr != "127.0.0.1"
+                && !overseasPublicDNS.contains(addr)
+                && (tag.contains("cn") || tag.contains("direct") || tag.contains("domestic"))
+        }), let addr = cnUDP["server"] as? String {
+            fallbackIP = addr
+        } else if let anyDirectUDP = servers.first(where: { s in
+            let addr = s["server"] as? String ?? ""
+            return (s["type"] as? String) == "udp"
+                && (s["detour"] as? String ?? "").isEmpty
+                && !addr.isEmpty && addr != "127.0.0.1"
+                && !overseasPublicDNS.contains(addr)
+        }), let addr = anyDirectUDP["server"] as? String {
+            fallbackIP = addr
+        }
+
+        for i in 0..<servers.count {
+            if (servers[i]["type"] as? String) == "local" {
+                var replacement: [String: Any] = [
+                    "type": "udp",
+                    "server": fallbackIP
+                ]
+                if let tag = servers[i]["tag"] as? String {
+                    replacement["tag"] = tag
+                }
+                servers[i] = replacement
+            }
+        }
+        dns["servers"] = servers
+        var cfg = rawCfg
+        cfg["dns"] = dns
+        return cfg
+    }
+
+    func applyIPv6PolicyObject(_ rawCfg: [String: Any], mode: IPv6Mode) -> [String: Any] {
+        guard mode != .followConfig else { return rawCfg }
+        var cfg = rawCfg
+        let enableIPv6 = (mode == .preferIPv4 || mode == .preferIPv6)
+
+        // 1. TUN inbound IPv6 address & link-local exclusion
+        if var inbounds = cfg["inbounds"] as? [[String: Any]] {
+            for i in 0..<inbounds.count {
+                guard (inbounds[i]["type"] as? String) == "tun" else { continue }
+                var addrs = (inbounds[i]["address"] as? [String]) ?? []
+                if enableIPv6 {
+                    if !addrs.contains(where: { $0.contains(":") }) {
+                        addrs.append("fdfe:dcba:9876::1/126")
+                    }
+                    inbounds[i]["address"] = addrs
+                    if var excl = inbounds[i]["route_exclude_address"] as? [String],
+                       !excl.contains("fe80::/10") {
+                        excl.append("fe80::/10")
+                        inbounds[i]["route_exclude_address"] = excl
+                    }
+                } else {
+                    addrs.removeAll { $0.contains(":") }
+                    if addrs.isEmpty { addrs = ["172.19.0.1/30"] }
+                    inbounds[i]["address"] = addrs
+                    if var excl = inbounds[i]["route_exclude_address"] as? [String] {
+                        excl.removeAll { $0.contains(":") }
+                        inbounds[i]["route_exclude_address"] = excl
+                    }
+                }
+            }
+            cfg["inbounds"] = inbounds
+        }
+
+        // 2. DNS strategy, FakeIP inet6_range, and AAAA rule handling
+        if var dns = cfg["dns"] as? [String: Any] {
+            dns["strategy"] = mode.rawValue
+
+            var fakeipTags: Set<String> = []
+            if var servers = dns["servers"] as? [[String: Any]] {
+                for i in 0..<servers.count {
+                    if (servers[i]["type"] as? String) == "fakeip" {
+                        if let tag = servers[i]["tag"] as? String {
+                            fakeipTags.insert(tag)
+                        }
+                        if enableIPv6 {
+                            if (servers[i]["inet6_range"] as? String ?? "").isEmpty {
+                                servers[i]["inet6_range"] = "fc00::/18"
+                            }
+                        } else {
+                            servers[i].removeValue(forKey: "inet6_range")
+                        }
+                    }
+                }
+                dns["servers"] = servers
+            }
+
+            if var rules = dns["rules"] as? [[String: Any]] {
+                let isAAAABlockRule: ([String: Any]) -> Bool = { r in
+                    let qt = r["query_type"] as? [String] ?? []
+                    let act = r["action"] as? String ?? ""
+                    return qt == ["AAAA"] && (act == "predefined" || act == "reject") && r["domain_suffix"] == nil && r["rule_set"] == nil
+                }
+
+                if enableIPv6 {
+                    rules.removeAll(where: isAAAABlockRule)
+                    for i in 0..<rules.count {
+                        if let srv = rules[i]["server"] as? String,
+                           fakeipTags.contains(srv),
+                           let qt = rules[i]["query_type"] as? [String],
+                           qt == ["A"] {
+                            rules[i]["query_type"] = ["A", "AAAA"]
+                        }
+                    }
+                } else {
+                    for i in 0..<rules.count {
+                        if let srv = rules[i]["server"] as? String,
+                           fakeipTags.contains(srv),
+                           let qt = rules[i]["query_type"] as? [String],
+                           qt.contains("AAAA") {
+                            let filtered = qt.filter { $0 != "AAAA" }
+                            rules[i]["query_type"] = filtered.isEmpty ? ["A"] : filtered
+                        }
+                    }
+                    if !rules.contains(where: isAAAABlockRule) {
+                        rules.insert(["query_type": ["AAAA"], "action": "predefined", "rcode": "NOERROR"], at: 0)
+                    }
+                }
+                dns["rules"] = rules
+            }
+            cfg["dns"] = dns
+        }
+
+        return cfg
+    }
+
+    // MARK: - Config Normalization & Validation
+
+    func prepareNativeConfig(_ rawObj: [String: Any], applyOptimizations: Bool) -> Data? {
+        var cfg = rawObj
+
+        // Keep warn log level to prevent high-CPU info logging churn
+        var logObj = (cfg["log"] as? [String: Any]) ?? [:]
+        logObj["level"] = "warn"
+        cfg["log"] = logObj
+
+        // Normalize TUN & ensure 172.19.0.1/30 never collides with 172.16.0.0/12
+        if var inbounds = cfg["inbounds"] as? [[String: Any]] {
+            for i in 0..<inbounds.count {
+                if (inbounds[i]["type"] as? String) == "tun" {
+                    if applyOptimizations {
+                        inbounds[i]["route_exclude_address"] = [
+                            "10.0.0.0/8",
+                            "172.16.0.0/15",
+                            "172.18.0.0/16",
+                            "172.20.0.0/14",
+                            "172.24.0.0/13",
+                            "192.168.0.0/16",
+                            "169.254.0.0/16"
+                        ]
+                    } else if var excl = inbounds[i]["route_exclude_address"] as? [String],
+                              excl.contains("172.16.0.0/12") {
+                        excl.removeAll { $0 == "172.16.0.0/12" }
+                        excl.append(contentsOf: ["172.16.0.0/15", "172.18.0.0/16", "172.20.0.0/14", "172.24.0.0/13"])
+                        inbounds[i]["route_exclude_address"] = excl
+                    }
+                }
+            }
+            cfg["inbounds"] = inbounds
+        }
+
+        // Ensure Clash API (loopback 9090, no secret) and cache_file path inside SFMBar working dir
+        var exp = (cfg["experimental"] as? [String: Any]) ?? [:]
+        var clash = (exp["clash_api"] as? [String: Any]) ?? [:]
+        clash["external_controller"] = "127.0.0.1:9090"
+        clash["secret"] = ""
+        exp["clash_api"] = clash
+
+        var cf = (exp["cache_file"] as? [String: Any]) ?? [:]
+        cf["enabled"] = true
+        cf["path"] = cacheDBPath
+        cf["store_fakeip"] = true
+        cf.removeValue(forKey: "store_rdrc")
+        exp["cache_file"] = cf
+        cfg["experimental"] = exp
+
+        // Clean deprecated DNS field on 1.14+
+        if var dns = cfg["dns"] as? [String: Any] {
+            if applyOptimizations && dns["strategy"] == nil {
+                dns["strategy"] = "prefer_ipv4"
+            }
+            dns.removeValue(forKey: "independent_cache")
+            cfg["dns"] = dns
+        }
+
+        // Prevent sing-box 1.14 http_client vs deprecated download_detour conflict on rule_sets
+        if var route = cfg["route"] as? [String: Any],
+           var ruleSets = route["rule_set"] as? [[String: Any]] {
+            for i in 0..<ruleSets.count {
+                if ruleSets[i]["http_client"] != nil || route["default_http_client"] != nil {
+                    ruleSets[i].removeValue(forKey: "download_detour")
+                }
+            }
+            route["rule_set"] = ruleSets
+            cfg["route"] = route
+        }
+
+        if applyOptimizations, var outbounds = cfg["outbounds"] as? [[String: Any]] {
+            for i in 0..<outbounds.count {
+                if (outbounds[i]["type"] as? String) == "urltest" {
+                    outbounds[i]["url"] = AppSettings.shared.speedTestURL
+                    outbounds[i]["interval"] = "10m"
+                    outbounds[i]["tolerance"] = 80
+                    outbounds[i]["idle_timeout"] = "30m"
+                }
+            }
+            cfg["outbounds"] = outbounds
+        }
+
+        // Inject user's custom direct & proxy domain overrides idempotently
+        cfg = applyCustomRulesObject(
+            cfg,
+            directDomains: AppSettings.shared.customDirectDomains,
+            proxyDomains: AppSettings.shared.customProxyDomains,
+            prevDirect: AppSettings.shared.lastAppliedDirectDomains,
+            prevProxy: AppSettings.shared.lastAppliedProxyDomains
+        )
+
+        return try? JSONSerialization.data(withJSONObject: cfg, options: [.prettyPrinted])
+    }
+
+    func activeMixedProxyPort() -> Int {
+        guard let data = try? Data(contentsOf: URL(fileURLWithPath: activeConfigPath)),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let inbounds = obj["inbounds"] as? [[String: Any]] else {
+            return proxyPort
+        }
+        for ib in inbounds {
+            let typ = ib["type"] as? String ?? ""
+            if typ == "mixed" || typ == "http", let p = ib["listen_port"] as? Int, p > 0 {
+                return p
+            }
+        }
+        return proxyPort
+    }
+
+    func applyCustomRulesObject(
+        _ rawCfg: [String: Any],
+        directDomains: [String],
+        proxyDomains: [String],
+        prevDirect: [String],
+        prevProxy: [String]
+    ) -> [String: Any] {
+        var cfg = rawCfg
+        let oldDirectSet = Set(prevDirect)
+        let oldProxySet = Set(prevProxy)
+        let newDirectSet = Set(directDomains)
+        let newProxySet = Set(proxyDomains)
+
+        var primaryProxyTag = "🚀节点选择"
+        if let outbounds = cfg["outbounds"] as? [[String: Any]] {
+            if let exact = outbounds.first(where: { ($0["tag"] as? String)?.contains("节点选择") == true }),
+               let t = exact["tag"] as? String {
+                primaryProxyTag = t
+            } else if let firstSel = outbounds.first(where: { ($0["type"] as? String) == "selector" }),
+                      let t = firstSel["tag"] as? String {
+                primaryProxyTag = t
+            }
+        }
+
+        if var route = cfg["route"] as? [String: Any],
+           var rules = route["rules"] as? [[String: Any]] {
+            rules.removeAll { r in
+                guard (r["action"] as? String) == "route",
+                      let ds = r["domain_suffix"] as? [String],
+                      let ob = r["outbound"] as? String,
+                      r.count == 3 else { return false }
+                let s = Set(ds)
+                if ob == "DIRECT" && ((!oldDirectSet.isEmpty && s == oldDirectSet) || (!newDirectSet.isEmpty && s == newDirectSet)) {
+                    return true
+                }
+                if ob == primaryProxyTag && ((!oldProxySet.isEmpty && s == oldProxySet) || (!newProxySet.isEmpty && s == newProxySet)) {
+                    return true
+                }
+                return false
+            }
+
+            var insertIdx = 0
+            for (idx, r) in rules.enumerated() {
+                let act = r["action"] as? String ?? ""
+                if act == "sniff" || act == "hijack-dns" || r["clash_mode"] != nil {
+                    insertIdx = idx + 1
+                } else {
+                    break
+                }
+            }
+
+            var toInsert: [[String: Any]] = []
+            if !directDomains.isEmpty {
+                toInsert.append(["action": "route", "domain_suffix": directDomains, "outbound": "DIRECT"])
+            }
+            if !proxyDomains.isEmpty {
+                toInsert.append(["action": "route", "domain_suffix": proxyDomains, "outbound": primaryProxyTag])
+            }
+            if !toInsert.isEmpty {
+                rules.insert(contentsOf: toInsert, at: min(insertIdx, rules.count))
+            }
+            route["rules"] = rules
+            cfg["route"] = route
+        }
+
+        if var dns = cfg["dns"] as? [String: Any],
+           let servers = dns["servers"] as? [[String: Any]],
+           var dnsRules = dns["rules"] as? [[String: Any]] {
+            let serverTags = Set(servers.compactMap { $0["tag"] as? String })
+            let directServer = serverTags.contains("cn") ? "cn" : (serverTags.contains("local") ? "local" : nil)
+            let proxyServer = serverTags.contains("fakeip") ? "fakeip" : (serverTags.contains("remote-doh") ? "remote-doh" : nil)
+
+            dnsRules.removeAll { r in
+                guard let ds = r["domain_suffix"] as? [String] else { return false }
+                let s = Set(ds)
+                if let srv = r["server"] as? String {
+                    if srv == directServer && r.count == 2 && ((!oldDirectSet.isEmpty && s == oldDirectSet) || (!newDirectSet.isEmpty && s == newDirectSet)) {
+                        return true
+                    }
+                    if srv == proxyServer && ((!oldProxySet.isEmpty && s == oldProxySet) || (!newProxySet.isEmpty && s == newProxySet)) {
+                        if r.count == 2 || (r.count == 3 && r["query_type"] != nil) { return true }
+                    }
+                }
+                return false
+            }
+
+            var dnsInsertIdx = 0
+            for (idx, r) in dnsRules.enumerated() {
+                if (r["action"] as? String) == "predefined" {
+                    dnsInsertIdx = idx + 1
+                } else {
+                    break
+                }
+            }
+
+            var dnsToInsert: [[String: Any]] = []
+            if !directDomains.isEmpty, let dsrv = directServer {
+                dnsToInsert.append(["domain_suffix": directDomains, "server": dsrv])
+            }
+            if !proxyDomains.isEmpty, let psrv = proxyServer {
+                if psrv == "fakeip" {
+                    dnsToInsert.append(["query_type": ["A"], "domain_suffix": proxyDomains, "server": psrv])
+                } else {
+                    dnsToInsert.append(["domain_suffix": proxyDomains, "server": psrv])
+                }
+            }
+            if !dnsToInsert.isEmpty {
+                dnsRules.insert(contentsOf: dnsToInsert, at: min(dnsInsertIdx, dnsRules.count))
+            }
+            dns["rules"] = dnsRules
+            cfg["dns"] = dns
+        }
+
+        return cfg
+    }
+
+    func saveAndApplyCustomRules(
+        directDomains: [String],
+        proxyDomains: [String],
+        completion: @escaping (Bool, String) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let prevDirect = AppSettings.shared.lastAppliedDirectDomains
+            let prevProxy = AppSettings.shared.lastAppliedProxyDomains
+            let profiles = self.loadProfiles()
+
+            var updatedDatas: [(String, Data)] = []
+            for prof in profiles {
+                let path = self.configPath(for: prof)
+                guard let raw = try? Data(contentsOf: URL(fileURLWithPath: path)),
+                      let obj = try? JSONSerialization.jsonObject(with: raw) as? [String: Any] else { continue }
+                let patched = self.applyCustomRulesObject(
+                    obj,
+                    directDomains: directDomains,
+                    proxyDomains: proxyDomains,
+                    prevDirect: prevDirect,
+                    prevProxy: prevProxy
+                )
+                guard let outData = try? JSONSerialization.data(withJSONObject: patched, options: [.prettyPrinted]) else {
+                    DispatchQueue.main.async { completion(false, "序列化配置失败") }
+                    return
+                }
+                let chk = self.validateConfigData(outData)
+                guard chk.ok else {
+                    DispatchQueue.main.async { completion(false, chk.errorMessage ?? "规则校验失败") }
+                    return
+                }
+                updatedDatas.append((path, outData))
+            }
+
+            for (path, data) in updatedDatas {
+                try? data.write(to: URL(fileURLWithPath: path), options: .atomic)
+            }
+            AppSettings.shared.customDirectDomains = directDomains
+            AppSettings.shared.customProxyDomains = proxyDomains
+            AppSettings.shared.lastAppliedDirectDomains = directDomains
+            AppSettings.shared.lastAppliedProxyDomains = proxyDomains
+            _ = self.syncActiveConfigFromSelected()
+
+            DispatchQueue.main.async {
+                completion(true, "已保存并应用到全部配置")
+            }
+        }
+    }
+
+    func updateProfileMetadata(id: String, newName: String, newURL: String?) -> Bool {
+        let trimmedName = newName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmedName.isEmpty else { return false }
+        var list = loadProfiles()
+        guard let idx = list.firstIndex(where: { $0.id == id }) else { return false }
+        list[idx].name = trimmedName
+        if let url = newURL {
+            let trimmedURL = url.trimmingCharacters(in: .whitespacesAndNewlines)
+            list[idx].remoteURL = trimmedURL
+            list[idx].kind = trimmedURL.isEmpty ? "local" : "remote"
+        }
+        saveProfiles(list)
+        return true
+    }
+
+    func validateConfigData(_ data: Data) -> (ok: Bool, errorMessage: String?) {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let outbounds = obj["outbounds"] as? [Any], !outbounds.isEmpty,
+              let inbounds = obj["inbounds"] as? [Any], !inbounds.isEmpty else {
+            return (false, "配置格式无效，缺少 inbounds 或 outbounds")
+        }
+
+        guard let bin = singBoxBinaryPath else {
+            return (true, nil)
+        }
+        let tmpPath = NSTemporaryDirectory() + "sfmbar-check-\(UUID().uuidString).json"
+        defer { try? FileManager.default.removeItem(atPath: tmpPath) }
+        do {
+            try data.write(to: URL(fileURLWithPath: tmpPath), options: .atomic)
+        } catch {
+            return (false, "临时校验文件写入失败")
+        }
+        let res = runProcess(bin, args: ["check", "-c", tmpPath])
+        if res.status == 0 {
+            return (true, nil)
+        }
+        let errLine = res.stderr
+            .split(separator: "\n")
+            .map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) }
+            .last(where: { !$0.isEmpty }) ?? "sing-box 配置校验未通过"
+        return (false, errLine)
+    }
+
+    // MARK: - Subscription HTTP & Usage Parsing
+
+    func makeSubscriptionSession(useProxy: Bool) -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.timeoutIntervalForRequest = 12.0
+        cfg.timeoutIntervalForResource = 16.0
+        if useProxy {
+            let port = activeMixedProxyPort()
+            cfg.connectionProxyDictionary = [
+                kCFNetworkProxiesHTTPEnable as String: true,
+                kCFNetworkProxiesHTTPProxy as String: proxyHost,
+                kCFNetworkProxiesHTTPPort as String: port,
+                kCFNetworkProxiesHTTPSEnable as String: true,
+                kCFNetworkProxiesHTTPSProxy as String: proxyHost,
+                kCFNetworkProxiesHTTPSPort as String: port
+            ]
+        }
+        return URLSession(configuration: cfg)
+    }
+
+    func parseSubscriptionUserInfo(_ header: String) -> SubscriptionUsageInfo? {
+        var upload: Int64 = 0
+        var download: Int64 = 0
+        var total: Int64 = 0
+        var expire: Int64 = 0
+        var foundAny = false
+
+        for part in header.split(separator: ";") {
+            let kv = part.split(separator: "=", maxSplits: 1)
+            guard kv.count == 2 else { continue }
+            let key = kv[0].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            let valStr = kv[1].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let dbl = Double(valStr) else { continue }
+            let intVal = Int64(dbl)
+            switch key {
+            case "upload": upload = intVal; foundAny = true
+            case "download": download = intVal; foundAny = true
+            case "total": total = intVal; foundAny = true
+            case "expire": expire = intVal
+            default: break
+            }
+        }
+        guard foundAny else { return nil }
+        return SubscriptionUsageInfo(upload: upload, download: download, total: total, expire: expire, fetchedAt: Date())
+    }
+
+    func performSubscriptionRequestSync(
+        url: URL,
+        method: String,
+        useProxy: Bool
+    ) -> (data: Data?, response: HTTPURLResponse?, error: Error?) {
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: 12.0)
+        req.httpMethod = method
+        req.setValue("SFM/1.14.8 (sing-box 1.14.8)", forHTTPHeaderField: "User-Agent")
+
+        let session = makeSubscriptionSession(useProxy: useProxy)
+        defer { session.finishTasksAndInvalidate() }
+
+        let sem = DispatchSemaphore(value: 0)
+        var outData: Data?
+        var outResp: HTTPURLResponse?
+        var outErr: Error?
+        session.dataTask(with: req) { data, resp, err in
+            outData = data
+            outResp = resp as? HTTPURLResponse
+            outErr = err
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 14.0)
+        return (outData, outResp, outErr)
+    }
+
+    func downloadSubscriptionSync(urlString: String, preferProxy: Bool) -> (data: Data?, usage: SubscriptionUsageInfo?, error: String?) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let url = URL(string: trimmed),
+              let scheme = url.scheme?.lowercased(),
+              scheme == "http" || scheme == "https" else {
+            return (nil, nil, "订阅链接格式无效")
+        }
+
+        let proxyModes = preferProxy ? [true, false] : [false, true]
+        var lastCode = 0
+        var parsedUsage: SubscriptionUsageInfo?
+
+        for useProxy in proxyModes {
+            let res = performSubscriptionRequestSync(url: url, method: "GET", useProxy: useProxy)
+            if let http = res.response {
+                lastCode = http.statusCode
+                if let header = http.value(forHTTPHeaderField: "subscription-userinfo"),
+                   let usage = parseSubscriptionUserInfo(header) {
+                    parsedUsage = usage
+                    AppSettings.shared.saveUsage(usage, for: trimmed)
+                }
+                if http.statusCode == 200, let data = res.data, !data.isEmpty {
+                    return (data, parsedUsage, nil)
+                }
+            }
+        }
+        return (nil, parsedUsage, lastCode > 0 ? "下载失败 HTTP \(lastCode)" : "订阅下载失败，请检查网络")
+    }
+
+    func nowUTCTimestamp() -> String {
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.timeZone = TimeZone(secondsFromGMT: 0)
+        fmt.dateFormat = "yyyy-MM-dd HH:mm:ss.SSS"
+        return fmt.string(from: Date())
+    }
+
+    func formatLocalShortTime(_ utcStr: String) -> String {
+        guard !utcStr.isEmpty else { return "" }
+        let inFmt = DateFormatter()
+        inFmt.locale = Locale(identifier: "en_US_POSIX")
+        inFmt.timeZone = TimeZone(secondsFromGMT: 0)
+        for pat in ["yyyy-MM-dd HH:mm:ss.SSS", "yyyy-MM-dd HH:mm:ss"] {
+            inFmt.dateFormat = pat
+            if let dt = inFmt.date(from: utcStr) {
+                let outFmt = DateFormatter()
+                outFmt.timeZone = TimeZone.current
+                outFmt.dateFormat = Calendar.current.isDateInToday(dt) ? "HH:mm" : "MM-dd HH:mm"
+                return outFmt.string(from: dt)
+            }
+        }
+        return ""
+    }
+
+    // MARK: - Profile CRUD
+
+    func addRemoteProfile(
+        name: String,
+        urlString: String,
+        activateNow: Bool,
+        preferProxy: Bool,
+        completion: @escaping (Bool, String, ProfileEntry?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedURL = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else {
+                DispatchQueue.main.async { completion(false, "请填写配置名称", nil) }
+                return
+            }
+
+            let dl = self.downloadSubscriptionSync(urlString: trimmedURL, preferProxy: preferProxy)
+            guard let rawData = dl.data else {
+                DispatchQueue.main.async { completion(false, dl.error ?? "下载失败", nil) }
+                return
+            }
+            guard let rawObj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+                  let prepared = self.prepareNativeConfig(rawObj, applyOptimizations: AppSettings.shared.autoOptimizeConfig) else {
+                DispatchQueue.main.async { completion(false, "订阅内容不是有效的 sing-box JSON", nil) }
+                return
+            }
+            let chk = self.validateConfigData(prepared)
+            guard chk.ok else {
+                DispatchQueue.main.async { completion(false, chk.errorMessage ?? "配置校验失败", nil) }
+                return
+            }
+
+            let id = "profile-" + String(UUID().uuidString.prefix(8)).lowercased()
+            let fileName = "\(id).json"
+            let dst = self.configsDir + "/" + fileName
+            do {
+                try prepared.write(to: URL(fileURLWithPath: dst), options: .atomic)
+            } catch {
+                DispatchQueue.main.async { completion(false, "写入配置文件失败", nil) }
+                return
+            }
+
+            var list = self.loadProfiles()
+            let shouldSelect = activateNow || list.isEmpty
+            if shouldSelect {
+                for i in 0..<list.count { list[i].isSelected = false }
+            }
+            let entry = ProfileEntry(
+                id: id,
+                name: trimmedName,
+                kind: "remote",
+                fileName: fileName,
+                remoteURL: trimmedURL,
+                lastUpdated: self.nowUTCTimestamp(),
+                isSelected: shouldSelect
+            )
+            list.append(entry)
+            self.saveProfiles(list)
+            if shouldSelect {
+                self.syncActiveConfigFromSelected()
+            }
+            DispatchQueue.main.async { completion(true, "已添加", entry) }
+        }
+    }
+
+    func addLocalProfile(
+        name: String,
+        jsonData: Data,
+        activateNow: Bool,
+        completion: @escaping (Bool, String, ProfileEntry?) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let trimmedName = name.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedName.isEmpty else {
+                DispatchQueue.main.async { completion(false, "请填写配置名称", nil) }
+                return
+            }
+            guard let rawObj = try? JSONSerialization.jsonObject(with: jsonData) as? [String: Any],
+                  let prepared = self.prepareNativeConfig(rawObj, applyOptimizations: false) else {
+                DispatchQueue.main.async { completion(false, "不是有效的 JSON 配置文件", nil) }
+                return
+            }
+            let chk = self.validateConfigData(prepared)
+            guard chk.ok else {
+                DispatchQueue.main.async { completion(false, chk.errorMessage ?? "配置校验失败", nil) }
+                return
+            }
+
+            let id = "profile-" + String(UUID().uuidString.prefix(8)).lowercased()
+            let fileName = "\(id).json"
+            let dst = self.configsDir + "/" + fileName
+            do {
+                try prepared.write(to: URL(fileURLWithPath: dst), options: .atomic)
+            } catch {
+                DispatchQueue.main.async { completion(false, "写入配置文件失败", nil) }
+                return
+            }
+
+            var list = self.loadProfiles()
+            let shouldSelect = activateNow || list.isEmpty
+            if shouldSelect {
+                for i in 0..<list.count { list[i].isSelected = false }
+            }
+            let entry = ProfileEntry(
+                id: id,
+                name: trimmedName,
+                kind: "local",
+                fileName: fileName,
+                remoteURL: "",
+                lastUpdated: self.nowUTCTimestamp(),
+                isSelected: shouldSelect
+            )
+            list.append(entry)
+            self.saveProfiles(list)
+            if shouldSelect {
+                self.syncActiveConfigFromSelected()
+            }
+            DispatchQueue.main.async { completion(true, "已添加", entry) }
+        }
+    }
+
+    func selectProfile(id: String) -> Bool {
+        var list = loadProfiles()
+        guard list.contains(where: { $0.id == id }) else { return false }
+        for i in 0..<list.count {
+            list[i].isSelected = (list[i].id == id)
+        }
+        saveProfiles(list)
+        return syncActiveConfigFromSelected()
+    }
+
+    func deleteProfile(id: String) -> (deletedSelected: Bool, ok: Bool) {
+        var list = loadProfiles()
+        guard let idx = list.firstIndex(where: { $0.id == id }) else {
+            return (false, false)
+        }
+        let removed = list.remove(at: idx)
+        try? FileManager.default.removeItem(atPath: configPath(for: removed))
+        let wasSelected = removed.isSelected
+        if wasSelected && !list.isEmpty {
+            list[0].isSelected = true
+        }
+        saveProfiles(list)
+        if wasSelected {
+            syncActiveConfigFromSelected()
+        }
+        return (wasSelected, true)
+    }
+
+    func updateRemoteProfileSync(_ entry: ProfileEntry, preferProxy: Bool) -> (ok: Bool, msg: String, shortTime: String?, usage: SubscriptionUsageInfo?, isCurrentlySelected: Bool) {
+        let dl = downloadSubscriptionSync(urlString: entry.remoteURL, preferProxy: preferProxy)
+        guard let rawData = dl.data else {
+            return (false, dl.error ?? "下载失败", nil, dl.usage, false)
+        }
+        guard let rawObj = try? JSONSerialization.jsonObject(with: rawData) as? [String: Any],
+              let prepared = prepareNativeConfig(rawObj, applyOptimizations: AppSettings.shared.autoOptimizeConfig) else {
+            return (false, "配置格式无效", nil, dl.usage, false)
+        }
+        let chk = validateConfigData(prepared)
+        guard chk.ok else {
+            return (false, "校验失败", nil, dl.usage, false)
+        }
+
+        let dst = configPath(for: entry)
+        do {
+            try prepared.write(to: URL(fileURLWithPath: dst), options: .atomic)
+        } catch {
+            return (false, "写入失败", nil, dl.usage, false)
+        }
+
+        let utcNow = nowUTCTimestamp()
+        var list = loadProfiles()
+        var selectedNow = false
+        if let idx = list.firstIndex(where: { $0.id == entry.id }) {
+            list[idx].lastUpdated = utcNow
+            selectedNow = list[idx].isSelected
+            saveProfiles(list)
+        }
+        if selectedNow {
+            syncActiveConfigFromSelected()
+        }
+        return (true, "已更新", formatLocalShortTime(utcNow), dl.usage, selectedNow)
+    }
+}

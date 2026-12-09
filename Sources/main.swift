@@ -1,0 +1,2047 @@
+import Cocoa
+import Foundation
+import Network
+import UserNotifications
+
+// MARK: - Main AppDelegate
+
+final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private enum TrafficActivity: Equatable {
+        case disconnected
+        case idle
+        case upload
+        case download
+        case both
+    }
+
+    private struct IconCacheKey: Hashable {
+        let theme: IconTheme
+        let style: TrafficDisplayStyle
+        let activity: TrafficActivity
+        let blinkPhase: Bool
+    }
+
+    private let apiBase = "http://127.0.0.1:9090"
+    private let usageRefreshInterval: TimeInterval = 6 * 3600
+    private let backend = SingBoxBackend.shared
+
+    private var statusItem: NSStatusItem!
+    private var state = SFMState()
+    private var cachedDelays: [String: Int] = [:]
+    private var cachedIcons: [IconCacheKey: NSImage] = [:]
+    private var refreshingUsageURLs: Set<String> = []
+    private var isToggling = false
+    private var isScreenAsleep = false
+    private var userExpectedConnected = false
+    private var timer: Timer?
+    private var trafficTimer: Timer?
+    private var autoUpdateTimer: Timer?
+    private var blinkTimer: Timer?
+    private var blinkPhase = false
+    private var isAutoUpdatingSubs = false
+    private var pathMonitor: NWPathMonitor?
+    private let pathMonitorQueue = DispatchQueue(label: "io.sfmbar.netmonitor", qos: .utility)
+    private var lastNetworkSignature: String?
+    private var networkFlushWorkItem: DispatchWorkItem?
+    private var currentActivity: TrafficActivity = .disconnected
+    private var lastAppliedKey: IconCacheKey?
+    private var lastSpeedSignature: String = ""
+    private var lastToolTip: String = ""
+    private var cachedActiveProfileName: String = ""
+    private var cachedUsageURL: String = ""
+    private var lastUpRate: Int64 = 0
+    private var lastDownRate: Int64 = 0
+    private var prevProxyConnBytes: [String: (up: Int64, down: Int64)]? = nil
+    private var isPollingTraffic = false
+    private var isDemoRunning = false
+    private var settingsController: SettingsWindowController?
+    private var configManagerController: ConfigManagerWindowController?
+    private var diagnosticsController: DiagnosticsWindowController?
+    private lazy var spinnerFrames: [NSImage] = makeSpinnerFrames()
+    private lazy var localAPISession: URLSession = {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpMaximumConnectionsPerHost = 2
+        cfg.timeoutIntervalForRequest = 1.0
+        cfg.timeoutIntervalForResource = 5.0
+        return URLSession(configuration: cfg)
+    }()
+
+    // MARK: - Lifecycle
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        setupEditMenu()
+        if Bundle.main.bundleURL.pathExtension == "app" {
+            UNUserNotificationCenter.current().delegate = self
+        }
+        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        if let button = statusItem.button {
+            button.target = self
+            button.action = #selector(statusItemClicked(_:))
+            button.sendAction(on: [.leftMouseUp, .rightMouseUp])
+            button.toolTip = "左键开关代理 · 右键菜单"
+        }
+
+        let wsnc = NSWorkspace.shared.notificationCenter
+        wsnc.addObserver(self, selector: #selector(handleSystemSleep(_:)), name: NSWorkspace.screensDidSleepNotification, object: nil)
+        wsnc.addObserver(self, selector: #selector(handleSystemSleep(_:)), name: NSWorkspace.willSleepNotification, object: nil)
+        wsnc.addObserver(self, selector: #selector(handleSystemWake(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
+        wsnc.addObserver(self, selector: #selector(handleSystemWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
+
+        refreshActiveProfileCache()
+        startNetworkMonitor()
+        startPollingTimers()
+
+        // Initial status check + optional auto-start proxy on launch
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            var initState = self.fetchStateSync(includeProxies: true)
+            if !initState.isConnected && AppSettings.shared.autoStartProxyOnLaunch && self.backend.isDaemonInstalled {
+                if self.backend.syncActiveConfigFromSelected() {
+                    _ = self.backend.ctl("start")
+                    self.waitForAPIReady(expectConnected: true, timeout: 5.0)
+                    initState = self.fetchStateSync(includeProxies: true)
+                }
+            }
+            DispatchQueue.main.async {
+                self.state = initState
+                self.userExpectedConnected = initState.isConnected
+                if !self.isDemoRunning {
+                    self.updateConnectionIcon(connected: initState.isConnected)
+                }
+                self.updateToolTipIfNeeded(up: self.lastUpRate, down: self.lastDownRate)
+            }
+        }
+
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self] in
+            self?.refreshStaleUsagesIfNeeded()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+            self?.runScheduledSubUpdateIfNeeded()
+        }
+    }
+
+    private func startNetworkMonitor() {
+        let monitor = NWPathMonitor()
+        monitor.pathUpdateHandler = { [weak self] path in
+            guard let self = self else { return }
+            // Ignore loopback & utun interfaces created by sing-box itself; watch physical/VPN interface changes
+            let ifaces = path.availableInterfaces
+                .filter { !$0.name.hasPrefix("lo") }
+                .map { "\($0.name):\($0.type)" }
+                .sorted()
+                .joined(separator: ",")
+            let sig = "\(path.status)|\(ifaces)|\(path.isExpensive)"
+
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                guard let prev = self.lastNetworkSignature else {
+                    self.lastNetworkSignature = sig
+                    return
+                }
+                guard prev != sig else { return }
+                self.lastNetworkSignature = sig
+
+                guard AppSettings.shared.flushOnNetworkChange,
+                      self.state.isConnected,
+                      !self.isToggling,
+                      !self.isScreenAsleep else { return }
+
+                self.networkFlushWorkItem?.cancel()
+                let work = DispatchWorkItem { [weak self] in
+                    guard let self = self, self.state.isConnected, !self.isToggling else { return }
+                    DispatchQueue.global(qos: .utility).async {
+                        self.sendSimpleAPIRequest(method: "DELETE", path: "/connections")
+                        DispatchQueue.main.async {
+                            self.prevProxyConnBytes = nil
+                        }
+                    }
+                }
+                self.networkFlushWorkItem = work
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2, execute: work)
+            }
+        }
+        monitor.start(queue: pathMonitorQueue)
+        pathMonitor = monitor
+    }
+
+    private func setupEditMenu() {
+        let mainMenu = NSMenu()
+        let editMenuItem = NSMenuItem()
+        mainMenu.addItem(editMenuItem)
+        let editMenu = NSMenu(title: "Edit")
+        editMenu.addItem(withTitle: "撤销", action: Selector(("undo:")), keyEquivalent: "z")
+        editMenu.addItem(withTitle: "剪切", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+        editMenu.addItem(withTitle: "拷贝", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+        editMenu.addItem(withTitle: "粘贴", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+        editMenu.addItem(withTitle: "全选", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+        editMenuItem.submenu = editMenu
+        NSApp.mainMenu = mainMenu
+    }
+
+    private func startPollingTimers() {
+        stopPollingTimers()
+        guard !isScreenAsleep else { return }
+
+        let stateT = Timer.scheduledTimer(withTimeInterval: 8.0, repeats: true) { [weak self] _ in
+            self?.refreshLightweightStatusAsync()
+        }
+        stateT.tolerance = 1.5
+        timer = stateT
+
+        let trafficT = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.pollProxyTrafficAsync()
+        }
+        trafficT.tolerance = 0.15
+        trafficTimer = trafficT
+
+        let autoUpdT = Timer.scheduledTimer(withTimeInterval: 1800.0, repeats: true) { [weak self] _ in
+            self?.runScheduledSubUpdateIfNeeded()
+        }
+        autoUpdT.tolerance = 120.0
+        autoUpdateTimer = autoUpdT
+    }
+
+    private func stopPollingTimers() {
+        timer?.invalidate()
+        timer = nil
+        trafficTimer?.invalidate()
+        trafficTimer = nil
+        autoUpdateTimer?.invalidate()
+        autoUpdateTimer = nil
+        stopBlinkTimer()
+    }
+
+    @objc private func handleSystemSleep(_ notification: Notification) {
+        isScreenAsleep = true
+        stopPollingTimers()
+    }
+
+    @objc private func handleSystemWake(_ notification: Notification) {
+        guard isScreenAsleep else { return }
+        isScreenAsleep = false
+        prevProxyConnBytes = nil
+        refreshStateAsync()
+        startPollingTimers()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
+            self?.runScheduledSubUpdateIfNeeded()
+        }
+    }
+
+    private func runScheduledSubUpdateIfNeeded() {
+        let hours = AppSettings.shared.autoUpdateIntervalHours
+        guard hours > 0, !isAutoUpdatingSubs, !isScreenAsleep else { return }
+
+        let interval = TimeInterval(hours * 3600)
+        let now = Date()
+        let stale = backend.loadProfiles().filter { prof in
+            guard prof.isRemote else { return false }
+            guard let dt = backend.parseUTCTimestamp(prof.lastUpdated) else { return true }
+            return now.timeIntervalSince(dt) >= interval
+        }
+        guard !stale.isEmpty else { return }
+
+        isAutoUpdatingSubs = true
+        updateAllRemoteProfiles(stale, onEachUpdated: { _, _, _ in }) { [weak self] _, _ in
+            DispatchQueue.main.async {
+                self?.isAutoUpdatingSubs = false
+                self?.refreshActiveProfileCache()
+            }
+        }
+    }
+
+    private func refreshActiveProfileCache() {
+        let profiles = backend.loadProfiles()
+        var name = ""
+        var usageURL = ""
+        if let sel = profiles.first(where: { $0.isSelected }) {
+            name = sel.name
+            if sel.isRemote {
+                usageURL = sel.urlOrEmpty
+            } else if let firstRemote = profiles.first(where: { $0.isRemote }) {
+                usageURL = firstRemote.urlOrEmpty
+            }
+        } else if let firstRemote = profiles.first(where: { $0.isRemote }) {
+            usageURL = firstRemote.urlOrEmpty
+        }
+        cachedActiveProfileName = name
+        cachedUsageURL = usageURL
+        updateToolTipIfNeeded(up: lastUpRate, down: lastDownRate)
+    }
+
+    // MARK: - Status Item Click & Windows
+
+    @objc private func statusItemClicked(_ sender: NSStatusBarButton) {
+        guard let event = NSApp.currentEvent else { return }
+        if event.type == .rightMouseUp || (event.type == .leftMouseUp && event.modifierFlags.contains(.control)) {
+            showContextMenu()
+        } else {
+            toggleProxy()
+        }
+    }
+
+    private func showContextMenu() {
+        state = fetchStateSync(includeProxies: true)
+        if !isDemoRunning {
+            updateConnectionIcon(connected: state.isConnected)
+        }
+        refreshActiveProfileCache()
+        refreshStaleUsagesIfNeeded()
+
+        let menu = buildMenu()
+        statusItem.menu = menu
+        statusItem.button?.performClick(nil)
+        statusItem.menu = nil
+    }
+
+    private func openSettingsWindow() {
+        if settingsController == nil {
+            settingsController = SettingsWindowController(
+                onSettingsChanged: { [weak self] in
+                    guard let self = self else { return }
+                    self.lastAppliedKey = nil
+                    self.lastSpeedSignature = ""
+                    if AppSettings.shared.trafficStyle == .off {
+                        self.stopBlinkTimer()
+                        if self.state.isConnected {
+                            self.currentActivity = .idle
+                        }
+                    }
+                    self.renderCurrentActivity(force: true)
+                },
+                onPreviewDemo: { [weak self] in
+                    self?.runPreviewDemo()
+                },
+                isLoginItemEnabled: { [weak self] in
+                    self?.checkLoginItemEnabled() ?? false
+                },
+                setLoginItemEnabled: { [weak self] enabled in
+                    self?.updateLoginItem(enabled: enabled)
+                },
+                onInstallDaemon: { [weak self] in
+                    self?.triggerDaemonInstall()
+                },
+                onUninstallDaemon: { [weak self] in
+                    self?.triggerDaemonUninstall()
+                },
+                onOpenConfigManager: { [weak self] in
+                    self?.openConfigManagerWindow()
+                },
+                isProxyConnected: { [weak self] in
+                    self?.state.isConnected ?? false
+                },
+                onKernelUpgraded: { [weak self] in
+                    guard let self = self, self.state.isConnected else { return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        self.reloadActiveKernel()
+                    }
+                },
+                onIPv6ModeChanged: { [weak self] in
+                    guard let self = self else { return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        if self.state.isConnected && self.backend.isDaemonInstalled {
+                            self.reloadActiveKernel()
+                        } else {
+                            _ = self.backend.syncActiveConfigFromSelected()
+                        }
+                    }
+                }
+            )
+        } else {
+            settingsController?.refreshDynamicStatus()
+        }
+        settingsController?.showWindow(nil)
+        settingsController?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func openConfigManagerWindow() {
+        if configManagerController == nil {
+            configManagerController = ConfigManagerWindowController(
+                isProxyConnected: { [weak self] in self?.state.isConnected ?? false },
+                onProfilesChanged: { [weak self] reloadActive in
+                    guard let self = self else { return }
+                    self.refreshActiveProfileCache()
+                    self.settingsController?.refreshDynamicStatus()
+                    if reloadActive && self.state.isConnected {
+                        DispatchQueue.global(qos: .userInitiated).async {
+                            self.reloadActiveKernel()
+                        }
+                    }
+                }
+            )
+        } else {
+            configManagerController?.refreshList()
+        }
+        configManagerController?.showWindow(nil)
+        configManagerController?.window?.makeKeyAndOrderFront(nil)
+        NSApp.activate(ignoringOtherApps: true)
+    }
+
+    private func triggerDaemonInstall() {
+        _ = backend.syncActiveConfigFromSelected()
+        backend.installDaemonInteractively { [weak self] ok, msg in
+            guard let self = self else { return }
+            self.settingsController?.refreshDynamicStatus()
+            if ok {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) {
+                    self.refreshStateAsync()
+                }
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "内核服务安装未完成"
+                alert.informativeText = msg
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
+    }
+
+    private func triggerDaemonUninstall() {
+        let confirm = NSAlert()
+        confirm.messageText = "卸载原生内核服务？"
+        confirm.informativeText = "将停止代理并移除系统守护服务，配置文件会保留。"
+        confirm.addButton(withTitle: "卸载")
+        confirm.addButton(withTitle: "取消")
+        confirm.alertStyle = .warning
+        guard confirm.runModal() == .alertFirstButtonReturn else { return }
+
+        backend.uninstallDaemonInteractively { [weak self] ok, msg in
+            guard let self = self else { return }
+            self.settingsController?.refreshDynamicStatus()
+            if ok {
+                self.refreshStateAsync()
+            } else {
+                let alert = NSAlert()
+                alert.messageText = "卸载未完成"
+                alert.informativeText = msg
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+        }
+    }
+
+    private func openDiagnosticsWindow(tab: Int = 0) {
+        if diagnosticsController == nil {
+            diagnosticsController = DiagnosticsWindowController(
+                fetchConnections: { [weak self] done in
+                    guard let self = self else { done([]); return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        done(self.fetchLiveConnectionRowsSync())
+                    }
+                },
+                closeConnection: { [weak self] connID, done in
+                    guard let self = self else { done(); return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        let encoded = connID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? connID
+                        self.sendSimpleAPIRequest(method: "DELETE", path: "/connections/\(encoded)")
+                        done()
+                    }
+                },
+                closeAllConnections: { [weak self] done in
+                    guard let self = self else { done(); return }
+                    DispatchQueue.global(qos: .userInitiated).async {
+                        self.sendSimpleAPIRequest(method: "DELETE", path: "/connections")
+                        done()
+                    }
+                }
+            )
+        }
+        diagnosticsController?.showAndRefresh(tab: tab)
+    }
+
+    private func fetchLiveConnectionRowsSync() -> [LiveConnectionRow] {
+        guard let root = fetchJSONSync(path: "/connections", timeout: 0.8),
+              let conns = root["connections"] as? [[String: Any]] else {
+            return []
+        }
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+
+        var rows: [LiveConnectionRow] = []
+        for c in conns {
+            guard let id = c["id"] as? String else { continue }
+            let meta = c["metadata"] as? [String: Any] ?? [:]
+            let host = (meta["host"] as? String ?? "").isEmpty
+                ? (meta["destinationIP"] as? String ?? "")
+                : (meta["host"] as? String ?? "")
+            let port = meta["destinationPort"] as? String ?? ""
+            let target = port.isEmpty ? host : "\(host):\(port)"
+            let network = meta["network"] as? String ?? "tcp"
+
+            let chains = c["chains"] as? [String] ?? []
+            let outbound = chains.first ?? "DIRECT"
+            let isProxy = !chains.isEmpty && !chains.contains("DIRECT") && !chains.contains("REJECT")
+
+            let rawRule = c["rule"] as? String ?? ""
+            let payload = c["rulePayload"] as? String ?? ""
+            let ruleText = Self.formatRuleSummary(rule: rawRule, payload: payload)
+
+            let up = (c["upload"] as? NSNumber)?.int64Value ?? 0
+            let down = (c["download"] as? NSNumber)?.int64Value ?? 0
+            let startStr = c["start"] as? String ?? ""
+            let startEpoch = iso.date(from: startStr)?.timeIntervalSince1970 ?? 0
+
+            rows.append(LiveConnectionRow(
+                id: id,
+                target: target,
+                hostOnly: host,
+                network: network,
+                rule: ruleText,
+                outbound: outbound,
+                isProxy: isProxy,
+                upload: up,
+                download: down,
+                startEpoch: startEpoch
+            ))
+        }
+        rows.sort { a, b in
+            if a.startEpoch != b.startEpoch { return a.startEpoch > b.startEpoch }
+            return a.totalBytes > b.totalBytes
+        }
+        return rows
+    }
+
+    private static func formatRuleSummary(rule: String, payload: String) -> String {
+        if !payload.isEmpty { return "\(rule): \(payload)" }
+        if rule.isEmpty { return "final" }
+        // Trim verbose sing-box rule string e.g. "rule_set=geosite-cn => route(DIRECT)" -> "geosite-cn"
+        var s = rule
+        if let arrow = s.range(of: " =>") {
+            s = String(s[..<arrow.lowerBound])
+        }
+        s = s.replacingOccurrences(of: "rule_set=", with: "")
+        s = s.replacingOccurrences(of: "domain_suffix=", with: "")
+        return s.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func runPreviewDemo() {
+        guard !isDemoRunning else { return }
+        isDemoRunning = true
+        lastUpRate = 128 * 1024
+        lastDownRate = 0
+        setActivity(.upload)
+        renderCurrentActivity(force: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) { [weak self] in
+            guard let self = self else { return }
+            self.lastUpRate = 0
+            self.lastDownRate = 2_400 * 1024
+            self.setActivity(.download)
+            self.renderCurrentActivity(force: true)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.8) { [weak self] in
+            guard let self = self else { return }
+            self.lastUpRate = 86 * 1024
+            self.lastDownRate = 640 * 1024
+            self.setActivity(.both)
+            self.renderCurrentActivity(force: true)
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.4) { [weak self] in
+            guard let self = self else { return }
+            self.isDemoRunning = false
+            self.lastUpRate = 0
+            self.lastDownRate = 0
+            self.setActivity(self.state.isConnected ? .idle : .disconnected)
+            self.renderCurrentActivity(force: true)
+        }
+    }
+
+    private func checkLoginItemEnabled() -> Bool {
+        let out = backend.runProcess("/usr/bin/osascript", args: [
+            "-e", "tell application \"System Events\" to get the name of every login item"
+        ]).stdout
+        return out.split(separator: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.contains("SFMBar")
+    }
+
+    private func updateLoginItem(enabled: Bool) {
+        if enabled {
+            let appPath = Bundle.main.bundlePath
+            backend.runProcess("/usr/bin/osascript", args: [
+                "-e", "tell application \"System Events\" to make login item at end with properties {path:\"\(appPath)\", hidden:true}"
+            ])
+        } else {
+            backend.runProcess("/usr/bin/osascript", args: [
+                "-e", "tell application \"System Events\" to delete login item \"SFMBar\""
+            ])
+        }
+    }
+
+    // MARK: - Native sing-box Start / Stop / Reload
+
+    private func waitForAPIReady(expectConnected: Bool, timeout: TimeInterval = 5.0) {
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            let alive = (fetchJSONSync(path: "/configs", timeout: 0.3) != nil)
+            if alive == expectConnected { return }
+            Thread.sleep(forTimeInterval: 0.15)
+        }
+    }
+
+    private func toggleProxy() {
+        guard !isToggling else { return }
+
+        if !backend.isDaemonInstalled {
+            triggerDaemonInstall()
+            return
+        }
+
+        isToggling = true
+        let currentlyConnected = state.isConnected
+        let targetConnected = !currentlyConnected
+        userExpectedConnected = targetConnected
+        updateConnectionIcon(connected: targetConnected)
+
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            if targetConnected {
+                _ = self.backend.syncActiveConfigFromSelected()
+                _ = self.backend.ctl("start")
+                self.waitForAPIReady(expectConnected: true)
+            } else {
+                _ = self.backend.ctl("stop")
+                self.waitForAPIReady(expectConnected: false)
+            }
+            let newState = self.fetchStateSync(includeProxies: true)
+            DispatchQueue.main.async {
+                self.state = newState
+                self.userExpectedConnected = newState.isConnected
+                self.isToggling = false
+                self.updateConnectionIcon(connected: newState.isConnected)
+                self.updateToolTipIfNeeded(up: self.lastUpRate, down: self.lastDownRate)
+            }
+        }
+    }
+
+    func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .list])
+    }
+
+    private func postSystemNotification(title: String, body: String) {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let center = UNUserNotificationCenter.current()
+        let deliver = {
+            let content = UNMutableNotificationContent()
+            content.title = title
+            content.body = body
+            let request = UNNotificationRequest(
+                identifier: "io.sfmbar.notify.\(UUID().uuidString)",
+                content: content,
+                trigger: nil
+            )
+            center.add(request, withCompletionHandler: nil)
+        }
+        center.getNotificationSettings { settings in
+            switch settings.authorizationStatus {
+            case .authorized, .provisional:
+                deliver()
+            case .notDetermined:
+                center.requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                    if granted { deliver() }
+                }
+            default:
+                break
+            }
+        }
+    }
+
+    private func notifyUnexpectedKernelExit() {
+        // Immediately clear volatile macOS DNS override so a crashed kernel never strands DNS
+        _ = backend.ctl("stop")
+        let logTail: String
+        if let raw = try? String(contentsOfFile: backend.logFilePath, encoding: .utf8),
+           let lastErr = raw.split(separator: "\n").map({ String($0).trimmingCharacters(in: .whitespacesAndNewlines) }).last(where: { !$0.isEmpty }) {
+            logTail = String(lastErr.prefix(120))
+        } else {
+            logTail = "请打开「连接与日志」查看内核日志"
+        }
+        postSystemNotification(title: "SFMBar · 代理内核意外退出", body: logTail)
+    }
+
+    private func copyTerminalProxyCommand() {
+        let port = backend.activeMixedProxyPort()
+        let cmd = "export http_proxy=http://127.0.0.1:\(port) https_proxy=http://127.0.0.1:\(port) all_proxy=socks5://127.0.0.1:\(port)"
+        let pb = NSPasteboard.general
+        pb.clearContents()
+        pb.setString(cmd, forType: .string)
+        postSystemNotification(title: "SFMBar", body: "已复制终端代理命令 · 端口 \(port)")
+    }
+
+    private func reloadActiveKernel() {
+        guard backend.isDaemonInstalled else { return }
+        isToggling = true
+        _ = backend.syncActiveConfigFromSelected()
+        _ = backend.ctl("restart")
+        waitForAPIReady(expectConnected: true, timeout: 6.0)
+        let newState = fetchStateSync(includeProxies: true)
+        DispatchQueue.main.async {
+            self.cachedDelays.removeAll()
+            self.state = newState
+            self.isToggling = false
+            self.updateConnectionIcon(connected: newState.isConnected)
+            self.updateToolTipIfNeeded(up: self.lastUpRate, down: self.lastDownRate)
+        }
+    }
+
+    private func refreshLightweightStatusAsync() {
+        if isToggling || isScreenAsleep { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let light = self.fetchStateSync(includeProxies: false)
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self, !self.isToggling else { return }
+                let wasConnected = self.state.isConnected
+                self.state.ncStatus = light.ncStatus
+                if light.isConnected {
+                    self.userExpectedConnected = true
+                    if !light.mode.isEmpty { self.state.mode = light.mode }
+                    if !light.modeList.isEmpty { self.state.modeList = light.modeList }
+                } else {
+                    self.state.selectors = []
+                    self.state.proxiesRaw = [:]
+                    if wasConnected && self.userExpectedConnected && self.backend.isDaemonInstalled {
+                        self.userExpectedConnected = false
+                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.6) { [weak self] in
+                            guard let self = self else { return }
+                            if self.fetchJSONSync(path: "/configs", timeout: 0.35) == nil && !self.isToggling {
+                                self.notifyUnexpectedKernelExit()
+                            }
+                        }
+                    }
+                }
+                if !self.isDemoRunning {
+                    self.updateConnectionIcon(connected: self.state.isConnected)
+                }
+                if !wasConnected && self.state.isConnected {
+                    self.refreshStateAsync()
+                }
+            }
+        }
+    }
+
+    private func refreshStateAsync() {
+        if isToggling { return }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            let newState = self.fetchStateSync(includeProxies: true)
+            DispatchQueue.main.async {
+                if !self.isToggling {
+                    self.state = newState
+                    if !self.isDemoRunning {
+                        self.updateConnectionIcon(connected: newState.isConnected)
+                    }
+                    self.updateToolTipIfNeeded(up: self.lastUpRate, down: self.lastDownRate)
+                }
+            }
+        }
+    }
+
+    private func fetchStateSync(includeProxies: Bool = true) -> SFMState {
+        var s = SFMState()
+        guard let cfg = fetchJSONSync(path: "/configs", timeout: 0.35) else {
+            s.ncStatus = "Disconnected"
+            return s
+        }
+        s.ncStatus = "Connected"
+        s.mode = cfg["mode"] as? String ?? ""
+        s.modeList = cfg["mode-list"] as? [String] ?? []
+        guard includeProxies else { return s }
+
+        if let pRoot = fetchJSONSync(path: "/proxies", timeout: 0.5),
+           let proxies = pRoot["proxies"] as? [String: [String: Any]] {
+            s.proxiesRaw = proxies
+            var delays = cachedDelays
+            var list: [ProxyGroupInfo] = []
+            for (name, info) in proxies {
+                if let hist = info["history"] as? [[String: Any]],
+                   let last = hist.last,
+                   let d = last["delay"] as? Int, d > 0 {
+                    delays[name] = d
+                }
+                let typ = info["type"] as? String ?? ""
+                let all = info["all"] as? [String] ?? []
+                if typ == "Selector" && !all.isEmpty {
+                    let now = info["now"] as? String ?? ""
+                    list.append(ProxyGroupInfo(name: name, now: now, all: all))
+                }
+            }
+            list.sort { a, b in
+                let rank: (String) -> Int = { n in
+                    if n.contains("节点选择") { return 0 }
+                    if n.contains("AI") { return 1 }
+                    return 2
+                }
+                let ra = rank(a.name), rb = rank(b.name)
+                if ra != rb { return ra < rb }
+                return a.name < b.name
+            }
+            s.selectors = list
+            s.delays = delays
+        }
+        return s
+    }
+
+    // MARK: - Subscription Usage Refresh & Profile Actions
+
+    private func fetchSubscriptionUsage(for urlString: String, completion: @escaping (SubscriptionUsageInfo?) -> Void) {
+        let trimmed = urlString.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, let url = URL(string: trimmed) else {
+            completion(nil)
+            return
+        }
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { completion(nil); return }
+            let preferProxy = self.state.isConnected
+            let proxyModes = preferProxy ? [true, false] : [false, true]
+            for useProxy in proxyModes {
+                for method in ["HEAD", "GET"] {
+                    let res = self.backend.performSubscriptionRequestSync(url: url, method: method, useProxy: useProxy)
+                    if let http = res.response,
+                       let header = http.value(forHTTPHeaderField: "subscription-userinfo"),
+                       let parsed = self.backend.parseSubscriptionUserInfo(header) {
+                        AppSettings.shared.saveUsage(parsed, for: trimmed)
+                        completion(parsed)
+                        return
+                    }
+                    if res.response == nil { break }
+                }
+            }
+            completion(nil)
+        }
+    }
+
+    private func refreshStaleUsagesIfNeeded() {
+        let urls = backend.loadProfiles().filter { $0.isRemote }.map { $0.remoteURL }
+        let now = Date()
+        for url in urls {
+            guard !url.isEmpty, !refreshingUsageURLs.contains(url) else { continue }
+            if let cached = AppSettings.shared.cachedUsage(for: url),
+               now.timeIntervalSince(cached.fetchedAt) < usageRefreshInterval {
+                continue
+            }
+            refreshingUsageURLs.insert(url)
+            fetchSubscriptionUsage(for: url) { [weak self] _ in
+                DispatchQueue.main.async {
+                    self?.refreshingUsageURLs.remove(url)
+                    self?.updateToolTipIfNeeded(up: self?.lastUpRate ?? 0, down: self?.lastDownRate ?? 0)
+                }
+            }
+        }
+    }
+
+    private func switchProfileAsync(to entry: ProfileEntry, completion: @escaping (Bool, String) -> Void) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { completion(false, "切换失败"); return }
+            guard self.backend.selectProfile(id: entry.id) else {
+                completion(false, "切换失败")
+                return
+            }
+            if self.state.isConnected && self.backend.isDaemonInstalled {
+                self.reloadActiveKernel()
+            }
+            DispatchQueue.main.async {
+                self.refreshActiveProfileCache()
+                self.configManagerController?.refreshList()
+            }
+            completion(true, "已切换")
+        }
+    }
+
+    private func updateAllRemoteProfiles(
+        _ profiles: [ProfileEntry],
+        onEachUpdated: @escaping (String, String, SubscriptionUsageInfo?) -> Void,
+        completion: @escaping (Int, Int) -> Void
+    ) {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { completion(0, profiles.count); return }
+            let preferProxy = self.state.isConnected
+            var okCount = 0
+            var activeUpdated = false
+
+            for prof in profiles {
+                let res = self.backend.updateRemoteProfileSync(prof, preferProxy: preferProxy)
+                if res.ok {
+                    okCount += 1
+                    if res.isCurrentlySelected { activeUpdated = true }
+                    DispatchQueue.main.async {
+                        onEachUpdated(prof.id, res.shortTime ?? "", res.usage)
+                    }
+                } else if let usage = res.usage {
+                    DispatchQueue.main.async {
+                        onEachUpdated(prof.id, "", usage)
+                    }
+                }
+            }
+
+            if activeUpdated && AppSettings.shared.autoReloadAfterUpdate && self.state.isConnected {
+                self.reloadActiveKernel()
+            }
+            DispatchQueue.main.async {
+                self.configManagerController?.refreshList()
+            }
+            completion(okCount, profiles.count)
+        }
+    }
+
+    // MARK: - Proxy Traffic Monitor & Icon Rendering
+
+    private func formatRate(_ bytesPerSec: Int64) -> String {
+        if bytesPerSec >= 10 * 1024 * 1024 {
+            return String(format: "%.0f MB/s", Double(bytesPerSec) / (1024.0 * 1024.0))
+        } else if bytesPerSec >= 1024 * 1024 {
+            return String(format: "%.1f MB/s", Double(bytesPerSec) / (1024.0 * 1024.0))
+        } else if bytesPerSec >= 1024 {
+            return String(format: "%.0f KB/s", Double(bytesPerSec) / 1024.0)
+        } else {
+            return "\(bytesPerSec) B/s"
+        }
+    }
+
+    private func formatRateTight(_ bytesPerSec: Int64) -> String {
+        if bytesPerSec >= 10 * 1024 * 1024 {
+            return String(format: "%.0fM/s", Double(bytesPerSec) / (1024.0 * 1024.0))
+        } else if bytesPerSec >= 1024 * 1024 {
+            return String(format: "%.1fM/s", Double(bytesPerSec) / (1024.0 * 1024.0))
+        } else if bytesPerSec >= 1024 {
+            return String(format: "%.0fK/s", Double(bytesPerSec) / 1024.0)
+        } else {
+            return "\(bytesPerSec)B/s"
+        }
+    }
+
+    private func formatRateCompact(_ bytesPerSec: Int64) -> String {
+        if bytesPerSec >= 10 * 1024 * 1024 {
+            return String(format: "%.0fM", Double(bytesPerSec) / (1024.0 * 1024.0))
+        } else if bytesPerSec >= 1024 * 1024 {
+            return String(format: "%.1fM", Double(bytesPerSec) / (1024.0 * 1024.0))
+        } else if bytesPerSec >= 1024 {
+            return String(format: "%.0fK", Double(bytesPerSec) / 1024.0)
+        } else {
+            return "\(bytesPerSec)B"
+        }
+    }
+
+    private func pollProxyTrafficAsync() {
+        guard !isDemoRunning, !isScreenAsleep else { return }
+        let style = AppSettings.shared.trafficStyle
+        let showSpeed = AppSettings.shared.showMenuBarSpeed
+        if style == .off && !showSpeed {
+            prevProxyConnBytes = nil
+            lastUpRate = 0
+            lastDownRate = 0
+            stopBlinkTimer()
+            setActivity(state.isConnected ? .idle : .disconnected)
+            return
+        }
+
+        guard state.isConnected, !isToggling, !isPollingTraffic else {
+            if !state.isConnected {
+                prevProxyConnBytes = nil
+                lastUpRate = 0
+                lastDownRate = 0
+                stopBlinkTimer()
+                setActivity(.disconnected)
+                updateToolTipIfNeeded(up: 0, down: 0)
+            }
+            return
+        }
+
+        isPollingTraffic = true
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self else { return }
+            defer {
+                DispatchQueue.main.async { self.isPollingTraffic = false }
+            }
+            guard let root = self.fetchJSONSync(path: "/connections", timeout: 0.6),
+                  let conns = root["connections"] as? [[String: Any]] else {
+                return
+            }
+
+            var current: [String: (up: Int64, down: Int64)] = [:]
+            var deltaUp: Int64 = 0
+            var deltaDown: Int64 = 0
+            let isFirstSample = (self.prevProxyConnBytes == nil)
+
+            for c in conns {
+                guard let id = c["id"] as? String else { continue }
+                let chains = c["chains"] as? [String] ?? []
+                let isDirectOrReject = chains.isEmpty || chains.contains("DIRECT") || chains.contains("REJECT")
+                if isDirectOrReject { continue }
+
+                let up = (c["upload"] as? NSNumber)?.int64Value ?? 0
+                let down = (c["download"] as? NSNumber)?.int64Value ?? 0
+                current[id] = (up, down)
+
+                if !isFirstSample {
+                    if let prev = self.prevProxyConnBytes?[id] {
+                        if up > prev.up { deltaUp += (up - prev.up) }
+                        if down > prev.down { deltaDown += (down - prev.down) }
+                    } else {
+                        deltaUp += up
+                        deltaDown += down
+                    }
+                }
+            }
+
+            self.prevProxyConnBytes = current
+
+            let threshold = Int64(AppSettings.shared.trafficThresholdKB) * 1024
+            let hasUp = deltaUp >= threshold
+            let hasDown = deltaDown >= threshold
+            let nextActivity: TrafficActivity
+            if hasUp && hasDown {
+                if style == .dominant {
+                    nextActivity = (deltaUp > deltaDown) ? .upload : .download
+                } else {
+                    nextActivity = .both
+                }
+            } else if hasUp {
+                nextActivity = .upload
+            } else if hasDown {
+                nextActivity = .download
+            } else {
+                nextActivity = .idle
+            }
+
+            DispatchQueue.main.async {
+                guard self.state.isConnected, !self.isToggling, !self.isDemoRunning else { return }
+                let speedChanged = (self.lastUpRate != deltaUp || self.lastDownRate != deltaDown)
+                self.lastUpRate = deltaUp
+                self.lastDownRate = deltaDown
+                self.setActivity(nextActivity)
+                if showSpeed && speedChanged {
+                    self.renderCurrentActivity(force: false)
+                }
+                self.updateToolTipIfNeeded(up: deltaUp, down: deltaDown)
+            }
+        }
+    }
+
+    private func updateToolTipIfNeeded(up: Int64, down: Int64) {
+        let tip: String
+        if !state.isConnected {
+            tip = backend.isDaemonInstalled
+                ? "sing-box · 已关闭\n左键开启 · 右键菜单"
+                : "sing-box · 未安装内核服务\n点击安装并开启"
+        } else {
+            var lines: [String] = []
+            var headerParts = ["sing-box"]
+            if !cachedActiveProfileName.isEmpty {
+                headerParts.append(cachedActiveProfileName)
+            }
+            if let primary = state.selectors.first {
+                let leaf = resolveLeaf(primary.now)
+                if !leaf.isEmpty { headerParts.append(leaf) }
+            }
+            lines.append(headerParts.joined(separator: " · "))
+
+            if up >= 1024 || down >= 1024 {
+                lines.append("代理流量 ↑ \(formatRate(up))  ↓ \(formatRate(down))")
+            }
+            if !cachedUsageURL.isEmpty, let usage = AppSettings.shared.cachedUsage(for: cachedUsageURL) {
+                lines.append(usage.summaryText)
+            }
+            lines.append("左键关闭 · 右键菜单")
+            tip = lines.joined(separator: "\n")
+        }
+        if tip != lastToolTip {
+            lastToolTip = tip
+            statusItem.button?.toolTip = tip
+        }
+    }
+
+    private func updateConnectionIcon(connected: Bool) {
+        if !connected {
+            prevProxyConnBytes = nil
+            stopBlinkTimer()
+            setActivity(.disconnected)
+            updateToolTipIfNeeded(up: 0, down: 0)
+        } else if currentActivity == .disconnected {
+            setActivity(.idle)
+            updateToolTipIfNeeded(up: lastUpRate, down: lastDownRate)
+        }
+    }
+
+    private func setActivity(_ activity: TrafficActivity) {
+        currentActivity = activity
+        let style = AppSettings.shared.trafficStyle
+        if style == .alternate && activity == .both {
+            startBlinkTimer()
+        } else {
+            stopBlinkTimer()
+        }
+        renderCurrentActivity(force: false)
+    }
+
+    private func startBlinkTimer() {
+        guard blinkTimer == nil else { return }
+        blinkTimer = Timer.scheduledTimer(withTimeInterval: 0.45, repeats: true) { [weak self] _ in
+            guard let self = self else { return }
+            self.blinkPhase.toggle()
+            self.renderCurrentActivity(force: false)
+        }
+    }
+
+    private func stopBlinkTimer() {
+        blinkTimer?.invalidate()
+        blinkTimer = nil
+        blinkPhase = false
+    }
+
+    private func renderCurrentActivity(force: Bool) {
+        let theme = AppSettings.shared.iconTheme
+        let style = AppSettings.shared.trafficStyle
+        let speedStyle = AppSettings.shared.speedStyle
+        let effectiveActivity: TrafficActivity = (style == .off && currentActivity != .disconnected) ? .idle : currentActivity
+        let effectivePhase = (style == .alternate && effectiveActivity == .both) ? blinkPhase : false
+
+        let threshold = Int64(AppSettings.shared.trafficThresholdKB) * 1024
+        let shouldShowSpeed: Bool
+        if effectiveActivity == .disconnected || speedStyle == .off {
+            shouldShowSpeed = false
+        } else if speedStyle == .autoTwoRows {
+            shouldShowSpeed = isDemoRunning || lastUpRate >= threshold || lastDownRate >= threshold
+        } else {
+            shouldShowSpeed = true
+        }
+
+        let key = IconCacheKey(theme: theme, style: style, activity: effectiveActivity, blinkPhase: effectivePhase)
+        let speedSig: String
+        if shouldShowSpeed {
+            let uTxt: String
+            let dTxt: String
+            switch speedStyle {
+            case .twoRowsCompact, .singleRow:
+                uTxt = formatRateCompact(lastUpRate)
+                dTxt = formatRateCompact(lastDownRate)
+            case .twoRowsNumeric:
+                uTxt = formatRateTight(lastUpRate)
+                dTxt = formatRateTight(lastDownRate)
+            default:
+                uTxt = formatRate(lastUpRate)
+                dTxt = formatRate(lastDownRate)
+            }
+            speedSig = "\(speedStyle.rawValue)|\(uTxt)|\(dTxt)"
+        } else {
+            speedSig = ""
+        }
+
+        if !force && key == lastAppliedKey && speedSig == lastSpeedSignature { return }
+        lastAppliedKey = key
+        lastSpeedSignature = speedSig
+
+        guard let button = statusItem.button else { return }
+        let baseImg = cachedIcons[key] ?? {
+            let built = buildMenuBarIcon(key: key)
+            if let built = built { cachedIcons[key] = built }
+            return built
+        }()
+
+        if let baseImg = baseImg {
+            if shouldShowSpeed {
+                button.image = composeIconWithSpeed(
+                    baseIcon: baseImg,
+                    style: speedStyle,
+                    up: lastUpRate,
+                    down: lastDownRate
+                )
+            } else {
+                button.image = baseImg
+            }
+        }
+        button.appearsDisabled = (effectiveActivity == .disconnected)
+        button.alphaValue = 1.0
+    }
+
+    private func drawBaseIcon(_ baseIcon: NSImage, in iconRect: NSRect, inkColor: NSColor) {
+        if baseIcon.isTemplate, let ctx = NSGraphicsContext.current?.cgContext {
+            ctx.saveGState()
+            ctx.beginTransparencyLayer(in: iconRect, auxiliaryInfo: nil)
+            baseIcon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            inkColor.setFill()
+            iconRect.fill(using: .sourceAtop)
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+        } else {
+            baseIcon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+        }
+    }
+
+    private func composeIconWithSpeed(
+        baseIcon: NSImage,
+        style: SpeedDisplayStyle,
+        up: Int64,
+        down: Int64
+    ) -> NSImage {
+        let iconW = ceil(baseIcon.size.width)
+        let xStart = iconW + 3.0
+
+        switch style {
+        case .twoRows, .autoTwoRows, .twoRowsCompact:
+            let compact = (style == .twoRowsCompact)
+            let upText = compact ? formatRateCompact(up) : formatRate(up)
+            let downText = compact ? formatRateCompact(down) : formatRate(down)
+            let arrowFont = NSFont.systemFont(ofSize: 8.5, weight: .bold)
+            let rateFont = NSFont.monospacedDigitSystemFont(ofSize: 9.2, weight: .regular)
+            let arrowW: CGFloat = 8.0
+            let arrowGap: CGFloat = 2.0
+            let textW: CGFloat = compact ? 27.0 : 41.5
+            let totalSize = NSSize(width: xStart + arrowW + arrowGap + textW, height: 22.0)
+
+            let out = NSImage(size: totalSize, flipped: false) { drawRect in
+                let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let textColor = isDark ? NSColor.white : NSColor.black
+                let iconRect = NSRect(x: 0, y: (drawRect.height - baseIcon.size.height) / 2.0, width: baseIcon.size.width, height: baseIcon.size.height)
+                self.drawBaseIcon(baseIcon, in: iconRect, inkColor: textColor)
+
+                let leftPara = NSMutableParagraphStyle()
+                leftPara.alignment = .left
+                leftPara.lineBreakMode = .byClipping
+                let textX = xStart + arrowW + arrowGap
+
+                ("↑" as NSString).draw(in: NSRect(x: xStart, y: 11.1, width: arrowW, height: 10.5), withAttributes: [.font: arrowFont, .foregroundColor: NSColor.systemRed])
+                (upText as NSString).draw(in: NSRect(x: textX, y: 10.8, width: textW, height: 10.5), withAttributes: [.font: rateFont, .foregroundColor: textColor, .paragraphStyle: leftPara])
+                ("↓" as NSString).draw(in: NSRect(x: xStart, y: 1.1, width: arrowW, height: 10.5), withAttributes: [.font: arrowFont, .foregroundColor: NSColor.systemBlue])
+                (downText as NSString).draw(in: NSRect(x: textX, y: 0.8, width: textW, height: 10.5), withAttributes: [.font: rateFont, .foregroundColor: textColor, .paragraphStyle: leftPara])
+                return true
+            }
+            out.isTemplate = false
+            return out
+
+        case .twoRowsNumeric:
+            let upText = formatRateTight(up)
+            let downText = formatRateTight(down)
+            let rateFont = NSFont.monospacedDigitSystemFont(ofSize: 9.2, weight: .regular)
+            let textW: CGFloat = 33.0
+            let numGap: CGFloat = (AppSettings.shared.trafficStyle == .dots) ? 3.5 : 4.0
+            let textX = iconW + numGap
+            let totalSize = NSSize(width: textX + textW, height: 22.0)
+            let isMonoTemplate = baseIcon.isTemplate
+
+            let out = NSImage(size: totalSize, flipped: false) { drawRect in
+                let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let textColor = isMonoTemplate ? NSColor.black : (isDark ? NSColor.white : NSColor.black)
+                let iconRect = NSRect(x: 0, y: (drawRect.height - baseIcon.size.height) / 2.0, width: baseIcon.size.width, height: baseIcon.size.height)
+                if isMonoTemplate {
+                    baseIcon.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                } else {
+                    self.drawBaseIcon(baseIcon, in: iconRect, inkColor: textColor)
+                }
+
+                let leftPara = NSMutableParagraphStyle()
+                leftPara.alignment = .left
+                leftPara.lineBreakMode = .byClipping
+
+                (upText as NSString).draw(in: NSRect(x: textX, y: 10.8, width: textW, height: 10.5), withAttributes: [.font: rateFont, .foregroundColor: textColor, .paragraphStyle: leftPara])
+                (downText as NSString).draw(in: NSRect(x: textX, y: 0.8, width: textW, height: 10.5), withAttributes: [.font: rateFont, .foregroundColor: textColor, .paragraphStyle: leftPara])
+                return true
+            }
+            out.isTemplate = isMonoTemplate
+            return out
+
+        case .singleRow:
+            let upText = formatRateCompact(up)
+            let dnText = formatRateCompact(down)
+            let arrowFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+            let rateFont = NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .regular)
+            let slotW: CGFloat = 36.0
+            let totalSize = NSSize(width: xStart + slotW * 2.0 + 3.0, height: 22.0)
+
+            let out = NSImage(size: totalSize, flipped: false) { drawRect in
+                let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let textColor = isDark ? NSColor.white : NSColor.black
+                let iconRect = NSRect(x: 0, y: (drawRect.height - baseIcon.size.height) / 2.0, width: baseIcon.size.width, height: baseIcon.size.height)
+                self.drawBaseIcon(baseIcon, in: iconRect, inkColor: textColor)
+
+                let upAttr = NSMutableAttributedString()
+                upAttr.append(NSAttributedString(string: "↑", attributes: [.font: arrowFont, .foregroundColor: NSColor.systemRed]))
+                upAttr.append(NSAttributedString(string: upText, attributes: [.font: rateFont, .foregroundColor: textColor]))
+                let dnAttr = NSMutableAttributedString()
+                dnAttr.append(NSAttributedString(string: "↓", attributes: [.font: arrowFont, .foregroundColor: NSColor.systemBlue]))
+                dnAttr.append(NSAttributedString(string: dnText, attributes: [.font: rateFont, .foregroundColor: textColor]))
+
+                let y = (drawRect.height - upAttr.size().height) / 2.0 - 0.5
+                upAttr.draw(at: NSPoint(x: xStart, y: y))
+                dnAttr.draw(at: NSPoint(x: xStart + slotW + 2.0, y: y))
+                return true
+            }
+            out.isTemplate = false
+            return out
+
+        case .downloadOnly:
+            let dnText = formatRate(down)
+            let arrowFont = NSFont.systemFont(ofSize: 10.5, weight: .bold)
+            let rateFont = NSFont.monospacedDigitSystemFont(ofSize: 11.0, weight: .regular)
+            let totalSize = NSSize(width: xStart + 54.0, height: 22.0)
+
+            let out = NSImage(size: totalSize, flipped: false) { drawRect in
+                let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let textColor = isDark ? NSColor.white : NSColor.black
+                let iconRect = NSRect(x: 0, y: (drawRect.height - baseIcon.size.height) / 2.0, width: baseIcon.size.width, height: baseIcon.size.height)
+                self.drawBaseIcon(baseIcon, in: iconRect, inkColor: textColor)
+
+                let colored = NSMutableAttributedString()
+                colored.append(NSAttributedString(string: "↓", attributes: [.font: arrowFont, .foregroundColor: NSColor.systemBlue]))
+                colored.append(NSAttributedString(string: " " + dnText, attributes: [.font: rateFont, .foregroundColor: textColor]))
+                colored.draw(at: NSPoint(x: xStart, y: (drawRect.height - colored.size().height) / 2.0 - 0.5))
+                return true
+            }
+            out.isTemplate = false
+            return out
+
+        case .off:
+            return baseIcon
+        }
+    }
+
+    private func buildMenuBarIcon(key: IconCacheKey) -> NSImage? {
+        let baseCfg = NSImage.SymbolConfiguration(pointSize: 16.5, weight: .regular)
+        let symbolName = (key.activity == .disconnected) ? key.theme.offSymbol : key.theme.onSymbol
+        let refCfg = baseCfg.applying(NSImage.SymbolConfiguration(paletteColors: [.white]))
+        guard let refSym = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SFMBar")?
+            .withSymbolConfiguration(refCfg) else { return nil }
+        let symSize = refSym.size
+
+        if key.style == .dots && key.activity != .disconnected {
+            let gapAfterIcon: CGFloat = 3.5
+            let dotD: CGFloat = 3.6
+            let totalSize = NSSize(width: ceil(symSize.width) + gapAfterIcon + dotD, height: max(20.0, ceil(symSize.height)))
+            let showUp = (key.activity == .upload || key.activity == .both)
+            let showDown = (key.activity == .download || key.activity == .both)
+            let isMonoTemplate = (!showUp && !showDown)
+
+            let out = NSImage(size: totalSize, flipped: false) { drawRect in
+                guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+                let isDark = NSAppearance.currentDrawing().bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+                let inkColor = isMonoTemplate ? NSColor.black : (isDark ? NSColor.white : NSColor.black)
+
+                let tintedCfg = baseCfg.applying(NSImage.SymbolConfiguration(paletteColors: [inkColor]))
+                if let tintedSym = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SFMBar")?
+                    .withSymbolConfiguration(tintedCfg) {
+                    let symRect = NSRect(x: 0, y: (drawRect.height - symSize.height) / 2.0, width: symSize.width, height: symSize.height)
+                    tintedSym.draw(in: symRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                }
+
+                let dotX = ceil(symSize.width) + gapAfterIcon
+                ctx.saveGState()
+                ctx.setAllowsAntialiasing(true)
+                ctx.setShouldAntialias(true)
+                ctx.setFillColor(showUp ? NSColor.systemRed.cgColor : inkColor.cgColor)
+                ctx.fillEllipse(in: CGRect(x: dotX, y: drawRect.midY + 2.4, width: dotD, height: dotD))
+                ctx.setFillColor(showDown ? NSColor.systemBlue.cgColor : inkColor.cgColor)
+                ctx.fillEllipse(in: CGRect(x: dotX, y: drawRect.midY - 2.4 - dotD, width: dotD, height: dotD))
+                ctx.restoreGState()
+                return true
+            }
+            out.isTemplate = isMonoTemplate
+            return out
+        }
+
+        if key.activity == .disconnected || key.activity == .idle {
+            let out = NSImage(size: symSize, flipped: false) { drawRect in
+                let blackCfg = baseCfg.applying(NSImage.SymbolConfiguration(paletteColors: [.black]))
+                if let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: "SFMBar")?
+                    .withSymbolConfiguration(blackCfg) {
+                    sym.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+                }
+                return true
+            }
+            out.isTemplate = true
+            return out
+        }
+
+        let out = NSImage(size: symSize, flipped: false) { drawRect in
+            guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+            let red = NSColor.systemRed.cgColor
+            let blue = NSColor.systemBlue.cgColor
+
+            ctx.saveGState()
+            ctx.setAllowsAntialiasing(true)
+            ctx.setShouldAntialias(true)
+            ctx.interpolationQuality = .high
+            ctx.beginTransparencyLayer(in: drawRect, auxiliaryInfo: nil)
+
+            refSym.draw(in: drawRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            ctx.setBlendMode(.sourceAtop)
+
+            switch key.activity {
+            case .upload:
+                ctx.setFillColor(red)
+                ctx.fill(drawRect)
+            case .download:
+                ctx.setFillColor(blue)
+                ctx.fill(drawRect)
+            case .both:
+                if key.style == .alternate {
+                    ctx.setFillColor(key.blinkPhase ? red : blue)
+                    ctx.fill(drawRect)
+                } else if key.style == .split {
+                    if key.theme == .paperplane {
+                        ctx.setFillColor(blue)
+                        ctx.fill(drawRect)
+                        let upperWing = CGMutablePath()
+                        upperWing.move(to: CGPoint(x: drawRect.minX, y: drawRect.minY))
+                        upperWing.addLine(to: CGPoint(x: drawRect.maxX, y: drawRect.maxY))
+                        upperWing.addLine(to: CGPoint(x: drawRect.minX, y: drawRect.maxY))
+                        upperWing.closeSubpath()
+                        ctx.setFillColor(red)
+                        ctx.addPath(upperWing)
+                        ctx.fillPath()
+                    } else if let cs = red.colorSpace ?? CGColorSpace(name: CGColorSpace.sRGB),
+                              let grad = CGGradient(
+                                  colorsSpace: cs,
+                                  colors: [red, red, blue, blue] as CFArray,
+                                  locations: [0.0, 0.42, 0.58, 1.0]
+                              ) {
+                        ctx.drawLinearGradient(
+                            grad,
+                            start: CGPoint(x: drawRect.midX, y: drawRect.maxY),
+                            end: CGPoint(x: drawRect.midX, y: drawRect.minY),
+                            options: []
+                        )
+                    }
+                } else {
+                    ctx.setFillColor(blue)
+                    ctx.fill(drawRect)
+                }
+            default:
+                break
+            }
+
+            ctx.endTransparencyLayer()
+            ctx.restoreGState()
+            return true
+        }
+        out.isTemplate = false
+        return out
+    }
+
+    // MARK: - Menu Builders
+
+    private func resolveLeaf(_ name: String, depth: Int = 0) -> String {
+        if depth > 4 { return name }
+        guard let info = state.proxiesRaw[name],
+              let now = info["now"] as? String,
+              !now.isEmpty, now != name else { return name }
+        return resolveLeaf(now, depth: depth + 1)
+    }
+
+    private func resolveDelay(_ name: String, depth: Int = 0) -> Int? {
+        if let d = state.delays[name], d > 0 { return d }
+        if depth > 3 { return nil }
+        if let info = state.proxiesRaw[name],
+           let now = info["now"] as? String,
+           !now.isEmpty, now != name {
+            return resolveDelay(now, depth: depth + 1)
+        }
+        return nil
+    }
+
+    private func cleanTitle(_ s: String) -> String {
+        let stripped = s.unicodeScalars.drop { scalar in
+            let v = scalar.value
+            return (v >= 0x1F300 && v <= 0x1FAFF) || (v >= 0x2600 && v <= 0x27BF) || v == 0xFE0F || v == 0x200D || v == 0x20
+        }
+        let res = String(String.UnicodeScalarView(stripped)).trimmingCharacters(in: .whitespaces)
+        return res.isEmpty ? s : res
+    }
+
+    private func displayModeLabel(_ m: String) -> String {
+        if m == "关闭代理" { return "直连模式" }
+        return m
+    }
+
+    private func truncateToWidth(_ text: String, font: NSFont, maxWidth: CGFloat) -> String {
+        let attrs: [NSAttributedString.Key: Any] = [.font: font]
+        if (text as NSString).size(withAttributes: attrs).width <= maxWidth { return text }
+        var chars = Array(text)
+        while chars.count > 1 {
+            chars.removeLast()
+            let candidate = String(chars) + "…"
+            if (candidate as NSString).size(withAttributes: attrs).width <= maxWidth { return candidate }
+        }
+        return "…"
+    }
+
+    private func makeSpinnerFrames() -> [NSImage] {
+        let count = 8
+        let side: CGFloat = 11.0
+        var frames: [NSImage] = []
+        for step in 0..<count {
+            let img = NSImage(size: NSSize(width: side, height: side), flipped: false) { rect in
+                guard let ctx = NSGraphicsContext.current?.cgContext else { return false }
+                let cx = rect.midX, cy = rect.midY
+                let innerR: CGFloat = 2.4, outerR: CGFloat = 4.8
+                ctx.setLineCap(.round)
+                ctx.setLineWidth(1.3)
+                for spoke in 0..<count {
+                    let dist = (step - spoke + count) % count
+                    let alpha = max(0.18, 1.0 - CGFloat(dist) * 0.115)
+                    let angle = CGFloat.pi / 2.0 - (CGFloat(spoke) * 2.0 * CGFloat.pi / CGFloat(count))
+                    ctx.setStrokeColor(NSColor.black.withAlphaComponent(alpha).cgColor)
+                    ctx.move(to: CGPoint(x: cx + cos(angle) * innerR, y: cy + sin(angle) * innerR))
+                    ctx.addLine(to: CGPoint(x: cx + cos(angle) * outerR, y: cy + sin(angle) * outerR))
+                    ctx.strokePath()
+                }
+                return true
+            }
+            img.isTemplate = true
+            frames.append(img)
+        }
+        return frames
+    }
+
+    private func makeNodeAttributedTitle(
+        name: String,
+        delay: Int?,
+        isActiveLeaf: Bool,
+        tabLocation: CGFloat,
+        maxNameWidth: CGFloat,
+        loadingFrame: Int? = nil
+    ) -> NSAttributedString {
+        let nameFont = isActiveLeaf
+            ? NSFont.systemFont(ofSize: NSFont.systemFontSize, weight: .medium)
+            : NSFont.menuFont(ofSize: 0)
+        let delayFont = NSFont.monospacedDigitSystemFont(ofSize: 11.5, weight: .regular)
+
+        let para = NSMutableParagraphStyle()
+        para.tabStops = [NSTextTab(textAlignment: .right, location: tabLocation)]
+        para.lineBreakMode = .byClipping
+
+        let displayName = truncateToWidth(name, font: nameFont, maxWidth: maxNameWidth)
+        let result = NSMutableAttributedString(string: displayName, attributes: [.font: nameFont, .paragraphStyle: para])
+
+        if let frame = loadingFrame, !spinnerFrames.isEmpty {
+            result.append(NSAttributedString(string: "\t", attributes: [.font: delayFont, .paragraphStyle: para]))
+            let att = NSTextAttachment()
+            att.image = spinnerFrames[frame % spinnerFrames.count]
+            att.bounds = CGRect(x: 0, y: -1.5, width: 11, height: 11)
+            let attStr = NSMutableAttributedString(attachment: att)
+            attStr.addAttribute(.paragraphStyle, value: para, range: NSRange(location: 0, length: attStr.length))
+            result.append(attStr)
+            return result
+        }
+
+        let delayText: String
+        let delayColor: NSColor
+        if let d = delay, d > 0 {
+            delayText = "\t\(d)ms"
+            delayColor = (d < 200) ? .systemGreen : ((d < 450) ? .systemOrange : .systemRed)
+        } else {
+            delayText = "\t—"
+            delayColor = .tertiaryLabelColor
+        }
+        result.append(NSAttributedString(string: delayText, attributes: [.font: delayFont, .foregroundColor: delayColor, .paragraphStyle: para]))
+        return result
+    }
+
+    private func makeGroupMenuItem(_ grp: ProxyGroupInfo) -> NSMenuItem {
+        let item = NSMenuItem(title: cleanTitle(grp.name), action: nil, keyEquivalent: "")
+        let isGlobalMode = state.mode.contains("全局") || state.mode.lowercased().contains("global")
+        if isGlobalMode,
+           let globalInfo = state.proxiesRaw["GLOBAL"],
+           let globalNow = globalInfo["now"] as? String,
+           globalNow == grp.name {
+            item.state = .on
+        }
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        let hoverCoord = MenuHoverCoordinator.attach(to: sub)
+
+        let submenuWidth: CGFloat = 310
+        let tabLocation: CGFloat = 266
+        let maxNameWidth: CGFloat = 212
+        sub.minimumWidth = submenuWidth
+
+        var nodeItems: [(String, NSMenuItem)] = []
+
+        let testItem = NSMenuItem()
+        let testView = InlineActionRowView(title: "测速", busyTitle: "测速中…", width: submenuWidth, hoverCoordinator: hoverCoord) { [weak self, weak sub] done in
+            guard let self = self else { done(nil, nil); return }
+            let groupName = grp.name
+
+            var frameIdx = 0
+            let renderLoadingFrame: () -> Void = { [weak self, weak sub] in
+                guard let self = self, let sub = sub else { return }
+                for (nodeName, mItem) in nodeItems {
+                    let isActive = (mItem.state == .on || mItem.state == .mixed)
+                    mItem.attributedTitle = self.makeNodeAttributedTitle(
+                        name: nodeName,
+                        delay: nil,
+                        isActiveLeaf: isActive,
+                        tabLocation: tabLocation,
+                        maxNameWidth: maxNameWidth,
+                        loadingFrame: frameIdx
+                    )
+                    sub.itemChanged(mItem)
+                }
+                frameIdx = (frameIdx + 1) % 8
+            }
+            renderLoadingFrame()
+
+            let spinTimer = Timer(timeInterval: 0.125, repeats: true) { [weak sub] t in
+                if sub == nil { t.invalidate(); return }
+                renderLoadingFrame()
+            }
+            RunLoop.main.add(spinTimer, forMode: .common)
+
+            DispatchQueue.global(qos: .userInitiated).async {
+                var allowed = CharacterSet.urlPathAllowed
+                allowed.remove(charactersIn: "/")
+                let encoded = groupName.addingPercentEncoding(withAllowedCharacters: allowed) ?? groupName
+                let probe = AppSettings.shared.speedTestURL
+                    .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204"
+                let path = "/group/\(encoded)/delay?url=\(probe)&timeout=3000"
+                let res = self.fetchJSONSync(path: path, timeout: 4.5)
+                let fresh = self.fetchStateSync(includeProxies: true)
+
+                DispatchQueue.main.async {
+                    spinTimer.invalidate()
+                    if let res = res {
+                        for (k, v) in res {
+                            if let d = v as? Int, d > 0 { self.cachedDelays[k] = d }
+                        }
+                    }
+                    var merged = fresh
+                    for (k, v) in self.cachedDelays { merged.delays[k] = v }
+                    self.state = merged
+
+                    let updatedNow = merged.selectors.first(where: { $0.name == groupName })?.now ?? grp.now
+                    let activeLeaf = self.resolveLeaf(updatedNow)
+                    for (nodeName, mItem) in nodeItems {
+                        let d = self.resolveDelay(nodeName)
+                        let isDirectSelected = (nodeName == updatedNow)
+                        let isIndirectLeaf = (!isDirectSelected && nodeName == activeLeaf)
+                        mItem.state = isDirectSelected ? .on : (isIndirectLeaf ? .mixed : .off)
+                        mItem.attributedTitle = self.makeNodeAttributedTitle(
+                            name: nodeName,
+                            delay: d,
+                            isActiveLeaf: isDirectSelected || isIndirectLeaf,
+                            tabLocation: tabLocation,
+                            maxNameWidth: maxNameWidth
+                        )
+                        sub?.itemChanged(mItem)
+                    }
+                    done(nil, nil)
+                }
+            }
+        }
+        testItem.view = testView
+        sub.addItem(testItem)
+
+        let fastestItem = NSMenuItem()
+        let fastestView = InlineActionRowView(title: "选最快节点", busyTitle: "测速择优中…", width: submenuWidth, hoverCoordinator: hoverCoord) { [weak self, weak sub] done in
+            guard let self = self else { done(nil, nil); return }
+            let groupName = grp.name
+
+            let pickAndSelect: () -> Void = { [weak self, weak sub] in
+                guard let self = self else { done(nil, nil); return }
+                var bestNode: String?
+                var bestDelay = Int.max
+                for nodeName in grp.all {
+                    if nodeName == "DIRECT" || nodeName == "REJECT" { continue }
+                    if let d = self.resolveDelay(nodeName), d > 0, d < bestDelay {
+                        bestDelay = d
+                        bestNode = nodeName
+                    }
+                }
+                guard let target = bestNode else {
+                    done("暂无可用节点", nil)
+                    return
+                }
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var allowed = CharacterSet.urlPathAllowed
+                    allowed.remove(charactersIn: "/")
+                    let encoded = groupName.addingPercentEncoding(withAllowedCharacters: allowed) ?? groupName
+                    self.sendAPIRequest(method: "PUT", path: "/proxies/\(encoded)", body: ["name": target])
+                    let fresh = self.fetchStateSync(includeProxies: true)
+                    DispatchQueue.main.async {
+                        var merged = fresh
+                        for (k, v) in self.cachedDelays { merged.delays[k] = v }
+                        self.state = merged
+                        let updatedNow = merged.selectors.first(where: { $0.name == groupName })?.now ?? target
+                        let activeLeaf = self.resolveLeaf(updatedNow)
+                        for (nodeName, mItem) in nodeItems {
+                            let d = self.resolveDelay(nodeName)
+                            let isDirectSelected = (nodeName == updatedNow)
+                            let isIndirectLeaf = (!isDirectSelected && nodeName == activeLeaf)
+                            mItem.state = isDirectSelected ? .on : (isIndirectLeaf ? .mixed : .off)
+                            mItem.attributedTitle = self.makeNodeAttributedTitle(
+                                name: nodeName,
+                                delay: d,
+                                isActiveLeaf: isDirectSelected || isIndirectLeaf,
+                                tabLocation: tabLocation,
+                                maxNameWidth: maxNameWidth
+                            )
+                            sub?.itemChanged(mItem)
+                        }
+                        self.updateToolTipIfNeeded(up: self.lastUpRate, down: self.lastDownRate)
+                        done("已切至最快 \(bestDelay)ms", nil)
+                    }
+                }
+            }
+
+            let hasAnyDelay = grp.all.contains { n in
+                n != "DIRECT" && n != "REJECT" && (self.resolveDelay(n) ?? 0) > 0
+            }
+            if hasAnyDelay {
+                pickAndSelect()
+            } else {
+                DispatchQueue.global(qos: .userInitiated).async {
+                    var allowed = CharacterSet.urlPathAllowed
+                    allowed.remove(charactersIn: "/")
+                    let encoded = groupName.addingPercentEncoding(withAllowedCharacters: allowed) ?? groupName
+                    let probe = AppSettings.shared.speedTestURL
+                        .addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed) ?? "http%3A%2F%2Fcp.cloudflare.com%2Fgenerate_204"
+                    let path = "/group/\(encoded)/delay?url=\(probe)&timeout=3000"
+                    let res = self.fetchJSONSync(path: path, timeout: 4.5)
+                    DispatchQueue.main.async {
+                        if let res = res {
+                            for (k, v) in res {
+                                if let d = v as? Int, d > 0 { self.cachedDelays[k] = d }
+                            }
+                        }
+                        pickAndSelect()
+                    }
+                }
+            }
+        }
+        fastestItem.view = fastestView
+        sub.addItem(fastestItem)
+        sub.addItem(.separator())
+
+        let activeLeaf = resolveLeaf(grp.now)
+        for node in grp.all {
+            let nItem = NSMenuItem(title: node, action: #selector(handleMenuAction(_:)), keyEquivalent: "")
+            nItem.target = self
+            let isDirectSelected = (node == grp.now)
+            let isIndirectLeaf = (!isDirectSelected && node == activeLeaf)
+            nItem.state = isDirectSelected ? .on : (isIndirectLeaf ? .mixed : .off)
+            nItem.attributedTitle = makeNodeAttributedTitle(
+                name: node,
+                delay: resolveDelay(node),
+                isActiveLeaf: isDirectSelected || isIndirectLeaf,
+                tabLocation: tabLocation,
+                maxNameWidth: maxNameWidth
+            )
+            nItem.representedObject = MenuActionPayload(kind: "select", arg1: grp.name, arg2: node)
+            sub.addItem(nItem)
+            nodeItems.append((node, nItem))
+        }
+        item.submenu = sub
+        return item
+    }
+
+    private func makeProfilesMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "配置管理", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+        let hoverCoord = MenuHoverCoordinator.attach(to: sub)
+        let subWidth: CGFloat = 276
+        sub.minimumWidth = subWidth
+
+        let profiles = backend.loadProfiles()
+        let remoteProfiles = profiles.filter { $0.isRemote }
+        var setCheckHandlers: [String: (Bool) -> Void] = [:]
+        var remoteCards: [String: ProfileCardRowView] = [:]
+        var activeID = profiles.first(where: { $0.isSelected })?.id ?? ""
+
+        if !remoteProfiles.isEmpty {
+            let allItem = NSMenuItem()
+            allItem.view = InlineActionRowView(
+                title: "更新订阅",
+                busyTitle: "更新订阅中…",
+                width: subWidth,
+                hoverCoordinator: hoverCoord
+            ) { [weak self] done in
+                guard let self = self else { done(nil, nil); return }
+                self.updateAllRemoteProfiles(
+                    remoteProfiles,
+                    onEachUpdated: { pid, newTime, usage in
+                        if !newTime.isEmpty { remoteCards[pid]?.setRightSubtitle(newTime) }
+                        if let usage = usage { remoteCards[pid]?.setUsage(usage) }
+                    },
+                    completion: { okCount, total in
+                        if okCount == total { done("已更新订阅", nil) }
+                        else if okCount > 0 { done("已更新 \(okCount)/\(total)", nil) }
+                        else { done("更新失败", nil) }
+                    }
+                )
+            }
+            sub.addItem(allItem)
+        }
+
+        let manageItem = NSMenuItem()
+        manageItem.view = MenuLinkRowView(
+            title: "添加与管理配置…",
+            width: subWidth,
+            hoverCoordinator: hoverCoord
+        ) { [weak self] in
+            self?.openConfigManagerWindow()
+        }
+        sub.addItem(manageItem)
+
+        if !profiles.isEmpty {
+            sub.addItem(.separator())
+            for (idx, prof) in profiles.enumerated() {
+                if idx > 0 { sub.addItem(.separator()) }
+                let pItem = NSMenuItem()
+                if prof.isRemote {
+                    let shortTime = backend.formatLocalShortTime(prof.lastUpdated)
+                    let cached = AppSettings.shared.cachedUsage(for: prof.remoteURL)
+                    let cardView = ProfileCardRowView(
+                        title: prof.name,
+                        busyTitle: "切换中…",
+                        rightSubtitle: shortTime,
+                        checked: prof.isSelected,
+                        usage: cached,
+                        width: subWidth,
+                        hoverCoordinator: hoverCoord,
+                        onSelectProfile: { [weak self] done in
+                            guard let self = self else { done(nil, nil); return }
+                            if activeID == prof.id {
+                                done("当前配置", nil)
+                                return
+                            }
+                            self.switchProfileAsync(to: prof) { ok, msg in
+                                if ok {
+                                    DispatchQueue.main.async {
+                                        activeID = prof.id
+                                        for (id, setter) in setCheckHandlers { setter(id == prof.id) }
+                                    }
+                                }
+                                done(msg, nil)
+                            }
+                        },
+                        onRefreshUsage: { [weak self] done in
+                            guard let self = self else { done(nil, nil); return }
+                            self.fetchSubscriptionUsage(for: prof.remoteURL) { info in
+                                done(info, info == nil ? "查询失败，请重试" : nil)
+                            }
+                        }
+                    )
+                    remoteCards[prof.id] = cardView
+                    setCheckHandlers[prof.id] = { [weak cardView] checked in cardView?.setChecked(checked) }
+                    pItem.view = cardView
+                } else {
+                    let rowView = InlineActionRowView(
+                        title: prof.name,
+                        busyTitle: "切换中…",
+                        rightSubtitle: prof.typeBadge,
+                        checked: prof.isSelected,
+                        width: subWidth,
+                        hoverCoordinator: hoverCoord
+                    ) { [weak self] done in
+                        guard let self = self else { done(nil, nil); return }
+                        if activeID == prof.id {
+                            done("当前配置", nil)
+                            return
+                        }
+                        self.switchProfileAsync(to: prof) { ok, msg in
+                            if ok {
+                                DispatchQueue.main.async {
+                                    activeID = prof.id
+                                    for (id, setter) in setCheckHandlers { setter(id == prof.id) }
+                                }
+                            }
+                            done(msg, nil)
+                        }
+                    }
+                    setCheckHandlers[prof.id] = { [weak rowView] checked in rowView?.setChecked(checked) }
+                    pItem.view = rowView
+                }
+                sub.addItem(pItem)
+            }
+        }
+
+        item.submenu = sub
+        return item
+    }
+
+    private func makeDiagnosticsMenuItem() -> NSMenuItem {
+        let item = NSMenuItem(title: "连接与日志", action: nil, keyEquivalent: "")
+        let sub = NSMenu()
+        sub.autoenablesItems = false
+
+        let connItem = NSMenuItem(title: "实时连接…", action: #selector(handleMenuAction(_:)), keyEquivalent: "")
+        connItem.target = self
+        connItem.representedObject = MenuActionPayload(kind: "openDiagnostics")
+        sub.addItem(connItem)
+
+        let logItem = NSMenuItem(title: "内核日志…", action: #selector(handleMenuAction(_:)), keyEquivalent: "")
+        logItem.target = self
+        logItem.representedObject = MenuActionPayload(kind: "openLogs")
+        sub.addItem(logItem)
+
+        sub.addItem(.separator())
+
+        let copyProxyItem = NSMenuItem(title: "复制终端代理命令", action: #selector(handleMenuAction(_:)), keyEquivalent: "")
+        copyProxyItem.target = self
+        copyProxyItem.representedObject = MenuActionPayload(kind: "copyProxyCmd")
+        sub.addItem(copyProxyItem)
+
+        item.submenu = sub
+        return item
+    }
+
+    private func buildMenu() -> NSMenu {
+        let menu = NSMenu()
+        menu.autoenablesItems = false
+
+        if !backend.isDaemonInstalled {
+            let installItem = NSMenuItem(title: "安装并开启原生内核…", action: #selector(handleMenuAction(_:)), keyEquivalent: "")
+            installItem.target = self
+            installItem.representedObject = MenuActionPayload(kind: "installDaemon")
+            menu.addItem(installItem)
+        } else {
+            let toggleItem = NSMenuItem(
+                title: state.isConnected ? "关闭代理" : "开启代理",
+                action: #selector(handleMenuAction(_:)),
+                keyEquivalent: ""
+            )
+            toggleItem.target = self
+            toggleItem.representedObject = MenuActionPayload(kind: "toggle")
+            menu.addItem(toggleItem)
+        }
+
+        if state.isConnected && !state.modeList.isEmpty {
+            menu.addItem(.separator())
+            for m in state.modeList {
+                let item = NSMenuItem(title: displayModeLabel(m), action: #selector(handleMenuAction(_:)), keyEquivalent: "")
+                item.target = self
+                item.state = (m == state.mode) ? .on : .off
+                item.representedObject = MenuActionPayload(kind: "mode", arg1: m)
+                menu.addItem(item)
+            }
+        }
+
+        if state.isConnected && !state.selectors.isEmpty {
+            menu.addItem(.separator())
+            let primary = Array(state.selectors.prefix(2))
+            let secondary = Array(state.selectors.dropFirst(2))
+            for grp in primary { menu.addItem(makeGroupMenuItem(grp)) }
+            if !secondary.isEmpty {
+                let moreItem = NSMenuItem(title: "更多分组", action: nil, keyEquivalent: "")
+                let moreSub = NSMenu()
+                for grp in secondary { moreSub.addItem(makeGroupMenuItem(grp)) }
+                moreItem.submenu = moreSub
+                menu.addItem(moreItem)
+            }
+        }
+
+        menu.addItem(.separator())
+        menu.addItem(makeProfilesMenuItem())
+        menu.addItem(makeDiagnosticsMenuItem())
+
+        let settingsItem = NSMenuItem(title: "设置…", action: #selector(handleMenuAction(_:)), keyEquivalent: "")
+        settingsItem.target = self
+        settingsItem.representedObject = MenuActionPayload(kind: "openSettings")
+        menu.addItem(settingsItem)
+
+        let quitItem = NSMenuItem(title: "退出", action: #selector(handleMenuAction(_:)), keyEquivalent: "")
+        quitItem.target = self
+        quitItem.representedObject = MenuActionPayload(kind: "quit")
+        menu.addItem(quitItem)
+
+        return menu
+    }
+
+    @objc private func handleMenuAction(_ sender: NSMenuItem) {
+        guard let payload = sender.representedObject as? MenuActionPayload else { return }
+        switch payload.kind {
+        case "toggle":
+            toggleProxy()
+        case "installDaemon":
+            triggerDaemonInstall()
+        case "mode":
+            let mode = payload.arg1
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                self?.sendAPIRequest(method: "PATCH", path: "/configs", body: ["mode": mode])
+                self?.refreshStateAsync()
+            }
+        case "select":
+            let group = payload.arg1
+            let node = payload.arg2
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                var allowed = CharacterSet.urlPathAllowed
+                allowed.remove(charactersIn: "/")
+                let encoded = group.addingPercentEncoding(withAllowedCharacters: allowed) ?? group
+                self?.sendAPIRequest(method: "PUT", path: "/proxies/\(encoded)", body: ["name": node])
+                self?.refreshStateAsync()
+            }
+        case "openConfigManager":
+            openConfigManagerWindow()
+        case "openDiagnostics":
+            openDiagnosticsWindow(tab: 0)
+        case "openLogs":
+            openDiagnosticsWindow(tab: 1)
+        case "copyProxyCmd":
+            copyTerminalProxyCommand()
+        case "openSettings":
+            openSettingsWindow()
+        case "quit":
+            NSApp.terminate(nil)
+        default:
+            break
+        }
+    }
+
+    // MARK: - Loopback Clash API
+
+    private func fetchJSONSync(path: String, timeout: TimeInterval = 0.6) -> [String: Any]? {
+        guard let url = URL(string: "\(apiBase)\(path)") else { return nil }
+        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+
+        let sem = DispatchSemaphore(value: 0)
+        var result: [String: Any]?
+        localAPISession.dataTask(with: req) { data, _, _ in
+            if let data = data,
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                result = obj
+            }
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + timeout + 0.2)
+        return result
+    }
+
+    private func sendSimpleAPIRequest(method: String, path: String) {
+        guard let url = URL(string: "\(apiBase)\(path)") else { return }
+        var req = URLRequest(url: url, timeoutInterval: 2.0)
+        req.httpMethod = method
+        let sem = DispatchSemaphore(value: 0)
+        localAPISession.dataTask(with: req) { _, _, _ in
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.5)
+    }
+
+    private func sendAPIRequest(method: String, path: String, body: [String: Any]) {
+        guard let url = URL(string: "\(apiBase)\(path)"),
+              let data = try? JSONSerialization.data(withJSONObject: body) else { return }
+        var req = URLRequest(url: url, timeoutInterval: 2.0)
+        req.httpMethod = method
+        req.httpBody = data
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        let sem = DispatchSemaphore(value: 0)
+        localAPISession.dataTask(with: req) { _, _, _ in
+            sem.signal()
+        }.resume()
+        _ = sem.wait(timeout: .now() + 2.5)
+    }
+}
+
+private extension ProfileEntry {
+    var urlOrEmpty: String { remoteURL }
+}
+
+let app = NSApplication.shared
+app.setActivationPolicy(.accessory)
+let delegate = AppDelegate()
+app.delegate = delegate
+app.run()

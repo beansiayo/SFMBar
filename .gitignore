@@ -1,0 +1,44 @@
+# macOS Finder & metadata
+.DS_Store
+.AppleDouble
+.LSOverride
+._*
+
+# Build & release artifacts
+build/
+dist/
+*.app/
+*.dmg
+*.zip
+*.dSYM/
+*.iconset/
+
+# Xcode & Swift
+.build/
+.swiftpm/
+DerivedData/
+*.xcodeproj/xcuserdata/
+*.xcworkspace/xcuserdata/
+*.xccheckout
+*.moved-aside
+
+# Local certificates, keys, configs & secrets
+*.p12
+*.pem
+*.key
+*.cer
+*.crt
+*.backup.json
+config_*.json
+profiles.json
+active.json
+cache.db
+*.env
+
+# Logs & temporary files
+*.log
+*.tmp
+*.swp
+*~
+.vscode/
+.idea/

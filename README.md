@@ -1,0 +1,133 @@
+<div align="center">
+
+<img src="docs/assets/icon.png" width="96" height="96" alt="SFMBar Icon" />
+
+# SFMBar
+
+**极简原生的 macOS `sing-box` 菜单栏客户端**
+
+纯 Swift / AppKit 编写 · 零 Electron · 原生 `LaunchDaemon` 驱动
+
+<p>
+  <img alt="macOS 13+" src="https://img.shields.io/badge/macOS-13%2B-111111?style=flat-square&logo=apple&logoColor=white" />
+  <img alt="Swift 5" src="https://img.shields.io/badge/Swift-5%20%C2%B7%20AppKit-F05138?style=flat-square&logo=swift&logoColor=white" />
+  <img alt="sing-box" src="https://img.shields.io/badge/Kernel-sing--box-0A84FF?style=flat-square" />
+  <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-34C759?style=flat-square" />
+</p>
+
+<p>
+  <a href="#核心特性">核心特性</a> ·
+  <a href="#快速开始">快速开始</a> ·
+  <a href="#工作原理">工作原理</a> ·
+  <a href="#权限与安全">权限与安全</a> ·
+  <a href="#开发与打包">开发与打包</a>
+</p>
+
+<br />
+
+<img src="docs/screenshots/hero.png" width="880" alt="SFMBar 界面总览" />
+
+</div>
+
+<br />
+
+## 为什么选择 SFMBar？
+
+| 原生轻量 | 稳定可靠 | 细节克制 |
+| :--- | :--- | :--- |
+| 纯 Swift / AppKit 实现，无 Electron / WebView 负担，息屏休眠自动停轮询，常驻 CPU 低于 `0.5%`。 | 直接托管 Homebrew 原生 `sing-box` 守护服务，自动接管与还原系统 DNS，避免连接假死与 DNS 泄漏。 | 定宽零抖动菜单栏，原生模板图自动适配深浅色与失焦状态，配置与用量信息集中呈现。 |
+
+---
+
+## 核心特性
+
+- **菜单栏轻交互**：左键一键开关 TUN 代理，右键展开紧凑菜单；悬停即可查看当前配置、选中节点、实时代理网速与剩余流量。
+- **外观与网速定制**：内置 4 套 SF Symbols 图标、5 种流量指示、7 种定宽零抖动网速样式，支持 3 秒实时预览。
+- **原地测速与择优**：分组子菜单原地测速（不关闭菜单、带加载动画），支持 **「选最快节点」** 一键切换至最低延迟节点。
+- **统一配置与用量卡片**：支持远程订阅、本地导入与粘贴 JSON，导入前自动执行 `sing-box check` 校验；订阅卡片集中展示剩余流量、到期时间、已用进度条与手动刷新，支持 12h / 24h 静默更新。
+- **自定义分流与 IPv6 策略**：图形化维护强制直连与强制代理域名后缀，自动同步至全部配置；提供 4 档 IPv6 策略（跟随配置 / 仅 IPv4 / IPv4 优先 / IPv6 优先），自动联动 TUN、FakeIP 与 DNS 规则并热重载。
+- **连接排障与内核维护**：支持实时连接搜索与断开、内核日志查看、一键复制终端代理命令、网络切换自动清理旧连接（`NWPathMonitor`）、内核异常退出自动恢复 DNS 并推送原生通知，以及内置 `sing-box` 版本检查与升级。
+
+---
+
+## 快速开始
+
+### 环境要求
+
+- **macOS 13.0+**（Apple Silicon / Intel）
+- **Xcode Command Line Tools**（`xcode-select --install`）
+- **[Homebrew](https://brew.sh)**（安装服务时会自动检测并安装 `sing-box`）
+
+### 1. 编译并安装应用
+
+```bash
+git clone https://github.com/<your-username>/SFMBar.git
+cd SFMBar
+make install
+```
+
+### 2. 启用原生内核服务（仅需授权 1 次）
+
+- **方式一（推荐）**：右键菜单栏 SFMBar 图标 → 点击 **「安装并开启原生内核…」**，在系统授权弹窗确认一次即可。
+- **方式二（终端）**：
+  ```bash
+  make daemon-install
+  ```
+
+完成后，右键菜单 → **「配置管理 → 添加与管理配置…」** 导入远程订阅或本地 `sing-box` 配置即可使用。
+
+---
+
+## 工作原理
+
+```mermaid
+flowchart LR
+    UI["SFMBar.app<br/>Swift / AppKit"] -->|"HTTP 127.0.0.1:9090<br/>Clash API"| SB["sing-box<br/>LaunchDaemon"]
+    UI -->|"sudo -n sfmbar-ctl<br/>start / stop / restart"| CTL["/usr/local/libexec/sfmbar-ctl"]
+    CTL -->|"launchctl + scutil"| SB
+    UI -->|"配置与缓存"| DATA["~/Library/Application Support/SFMBar/"]
+    SB -->|"加载 active.json"| DATA
+```
+
+---
+
+## 权限与安全
+
+TUN 模式创建虚拟网卡和路由表需要 `root` 权限。为避免每次开关代理重复输入密码，`Scripts/install_daemon.sh` 按最小权限原则仅安装以下 3 个文件：
+
+| 路径 | 说明 |
+| :--- | :--- |
+| `/Library/LaunchDaemons/io.sfmbar.singbox.plist` | 原生 `sing-box` 后台守护服务配置 |
+| `/usr/local/libexec/sfmbar-ctl` | 仅 `root` 可写的控制脚本（`start` / `stop` / `restart` / `status`） |
+| `/etc/sudoers.d/sfmbar-singbox` | 仅允许当前用户免密调用 `/usr/local/libexec/sfmbar-ctl`（经 `visudo -cf` 校验） |
+
+代理开启时仅通过 `scutil` 在内存中临时注册系统 DNS 规则，关闭代理、内核异常退出、卸载或系统重启时自动清除，不会改动持久化系统网络配置；所有用户配置、缓存与日志均保存在 `~/Library/Application Support/SFMBar/`。
+
+---
+
+## 开发与打包
+
+```bash
+make build             # 编译至 build/SFMBar.app（不影响正在运行的实例）
+make install           # 编译安装至 ~/Applications/SFMBar.app 并启动
+make dist              # 生成发布包 dist/SFMBar-<version>-macos.zip
+make icon              # 重新生成 Resources/AppIcon.icns
+make daemon-install    # 安装或重装原生 sing-box 后台服务
+make daemon-uninstall  # 卸载后台服务（保留本地配置）
+make clean             # 清理 build/ 与 dist/
+```
+
+---
+
+## 卸载
+
+1. 在设置窗口点击 **「内核与配置 → 卸载」**（或执行 `make daemon-uninstall`）移除后台守护服务；
+2. 删除 `~/Applications/SFMBar.app`；
+3. 如需一并清理配置与缓存，删除 `~/Library/Application Support/SFMBar`。
+
+---
+
+## 致谢与协议
+
+- 代理内核基于 [SagerNet/sing-box](https://github.com/SagerNet/sing-box)。
+- 本项目采用 [MIT License](LICENSE) 开源。
