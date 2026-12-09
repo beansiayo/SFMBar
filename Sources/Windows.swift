@@ -233,7 +233,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let setLoginItemEnabled: (Bool) -> Void
     private let onInstallDaemon: () -> Void
     private let onUninstallDaemon: () -> Void
-    private let onOpenConfigManager: () -> Void
     private let isProxyConnected: () -> Bool
     private let onKernelUpgraded: () -> Void
     private let onIPv6ModeChanged: () -> Void
@@ -274,7 +273,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var appVersionLabel: NSTextField!
     private var appSpinner: NSProgressIndicator!
     private var appUpdateBtn: NSButton!
-    private var profileCountLabel: NSTextField!
 
     private var installedKernelVersion: String?
     private var availableKernelVersion: String?
@@ -289,7 +287,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         setLoginItemEnabled: @escaping (Bool) -> Void,
         onInstallDaemon: @escaping () -> Void,
         onUninstallDaemon: @escaping () -> Void,
-        onOpenConfigManager: @escaping () -> Void,
         isProxyConnected: @escaping () -> Bool,
         onKernelUpgraded: @escaping () -> Void,
         onIPv6ModeChanged: @escaping () -> Void = {},
@@ -302,7 +299,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         self.setLoginItemEnabled = setLoginItemEnabled
         self.onInstallDaemon = onInstallDaemon
         self.onUninstallDaemon = onUninstallDaemon
-        self.onOpenConfigManager = onOpenConfigManager
         self.isProxyConnected = isProxyConnected
         self.onKernelUpgraded = onKernelUpgraded
         self.onIPv6ModeChanged = onIPv6ModeChanged
@@ -618,24 +614,12 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         rightAppVersion.alignment = .centerY
         rightAppVersion.spacing = 8
 
-        profileCountLabel = NSTextField(labelWithString: "")
-        profileCountLabel.font = NSFont.systemFont(ofSize: 12.5)
-        profileCountLabel.textColor = .secondaryLabelColor
-        let manageBtn = NSButton(title: "管理配置…", target: self, action: #selector(manageConfigsClicked(_:)))
-        manageBtn.bezelStyle = .rounded
-        let rightCfg = NSStackView(views: [profileCountLabel, manageBtn])
-        rightCfg.orientation = .horizontal
-        rightCfg.alignment = .centerY
-        rightCfg.spacing = 10
-
         let kernelCard = makeStyledCard(wrapping: makeStyledVerticalList([
             makeStyledRow(title: "原生内核服务", control: rightDaemon),
             makeStyledDivider(),
             makeStyledRow(title: "内核版本", control: rightVersion),
             makeStyledDivider(),
-            makeStyledRow(title: "应用版本", control: rightAppVersion),
-            makeStyledDivider(),
-            makeStyledRow(title: "代理配置", control: rightCfg)
+            makeStyledRow(title: "应用版本", control: rightAppVersion)
         ]))
         let kernelSecTitle = makeStyledSectionTitle("内核与版本")
         kernelPane = NSStackView(views: [kernelSecTitle, kernelCard])
@@ -760,9 +744,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             appVersionLabel.textColor = .secondaryLabelColor
             appUpdateBtn.title = "检查更新"
         }
-
-        let count = SingBoxBackend.shared.loadProfiles().count
-        profileCountLabel.stringValue = "\(count) 个配置"
     }
 
     @objc private func iconChanged(_ sender: NSPopUpButton) {
@@ -899,7 +880,6 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     @objc private func previewClicked(_ sender: NSButton) { onPreviewDemo() }
     @objc private func installDaemonClicked(_ sender: NSButton) { onInstallDaemon() }
     @objc private func uninstallDaemonClicked(_ sender: NSButton) { onUninstallDaemon() }
-    @objc private func manageConfigsClicked(_ sender: NSButton) { onOpenConfigManager() }
 
     @objc private func kernelUpdateClicked(_ sender: NSButton) {
         guard !isKernelBusy else { return }

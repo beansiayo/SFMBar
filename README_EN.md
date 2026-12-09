@@ -85,7 +85,7 @@ make install
 - **Via UI (Recommended)**: Right-click the menu bar icon → **「安装并开启原生内核…」** and confirm once.
 - **Via Terminal**: `make daemon-install`
 
-Import your remote subscription or local `sing-box` JSON via **「配置管理 → 添加与管理配置…」** and you are ready to go.
+Import your remote subscription or local `sing-box` JSON via **「配置管理 → 管理配置…」** and you are ready to go.
 
 ---
 

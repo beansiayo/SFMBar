@@ -531,9 +531,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 onUninstallDaemon: { [weak self] in
                     self?.triggerDaemonUninstall()
                 },
-                onOpenConfigManager: { [weak self] in
-                    self?.openConfigManagerWindow()
-                },
                 isProxyConnected: { [weak self] in
                     self?.state.isConnected ?? false
                 },
@@ -1993,7 +1990,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         let manageItem = NSMenuItem()
         manageItem.view = MenuLinkRowView(
-            title: "添加与管理配置…",
+            title: "管理配置…",
             width: subWidth,
             hoverCoordinator: hoverCoord
         ) { [weak self] in
