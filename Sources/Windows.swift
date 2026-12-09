@@ -1208,7 +1208,7 @@ final class ConfigManagerWindowController: NSWindowController {
         proxyTextView.autoresizingMask = [.width]
         proxyScroll.documentView = proxyTextView
 
-        let rSec3 = makeStyledSectionTitle("按应用进程分流 · 逗号分隔进程名")
+        let rSec3 = makeStyledSectionTitle("按应用与 CLI 进程分流 · 逗号分隔进程名")
         directAppsField = NSTextField(string: "")
         directAppsField.placeholderString = "例如 WeChat, TencentMeeting, Feishu"
         directAppsField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
@@ -1224,7 +1224,7 @@ final class ConfigManagerWindowController: NSWindowController {
         directAppCtrl.spacing = 6
 
         proxyAppsField = NSTextField(string: "")
-        proxyAppsField.placeholderString = "例如 Cursor, claude"
+        proxyAppsField.placeholderString = "例如 Claude, Antigravity, claude, codex, agy"
         proxyAppsField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         proxyAppsField.usesSingleLineMode = true
         proxyAppsField.cell?.isScrollable = true
@@ -1457,40 +1457,140 @@ final class ConfigManagerWindowController: NSWindowController {
         return out
     }
 
-    private func pickAppExecutableName(completion: (String?) -> Void) {
+    private var pendingAppPickerTargetIsProxy = false
+
+    private func showAppAndCLIPickerMenu(from button: NSButton, isProxy: Bool) {
+        pendingAppPickerTargetIsProxy = isProxy
+        let menu = NSMenu()
+
+        let pickApp = NSMenuItem(title: "选择桌面应用 (.app)…", action: #selector(pickAppBundleAction(_:)), keyEquivalent: "")
+        pickApp.target = self
+        menu.addItem(pickApp)
+
+        let pickCLI = NSMenuItem(title: "选择 CLI 可执行文件…", action: #selector(pickCLIBinaryAction(_:)), keyEquivalent: "")
+        pickCLI.target = self
+        menu.addItem(pickCLI)
+
+        menu.addItem(.separator())
+
+        // Common presets submenu
+        let commonTitle = isProxy ? "常用 AI 应用与 CLI" : "常用国内直连应用"
+        let commonItem = NSMenuItem(title: commonTitle, action: nil, keyEquivalent: "")
+        let commonSub = NSMenu()
+        let groups: [[String]] = isProxy
+            ? [["Claude", "ChatGPT", "Cursor", "Antigravity", "Codex"], ["claude", "codex", "agy", "gemini", "gh", "uv"]]
+            : [["WeChat", "TencentMeeting", "Feishu", "DingTalk", "QQ", "Thunder", "BaiduNetdisk"]]
+        for (gIdx, grp) in groups.enumerated() {
+            if gIdx > 0 { commonSub.addItem(.separator()) }
+            for name in grp {
+                let it = NSMenuItem(title: name, action: #selector(insertPickedProcessAction(_:)), keyEquivalent: "")
+                it.target = self
+                it.representedObject = name
+                commonSub.addItem(it)
+            }
+        }
+        commonItem.submenu = commonSub
+        menu.addItem(commonItem)
+
+        // Running apps & CLI processes submenu
+        let runningItem = NSMenuItem(title: "从当前运行进程选择", action: nil, keyEquivalent: "")
+        let runningSub = NSMenu()
+        let runningProcs = listNotableRunningProcesses()
+        if runningProcs.isEmpty {
+            let empty = NSMenuItem(title: "暂无可选进程", action: nil, keyEquivalent: "")
+            empty.isEnabled = false
+            runningSub.addItem(empty)
+        } else {
+            for name in runningProcs {
+                let it = NSMenuItem(title: name, action: #selector(insertPickedProcessAction(_:)), keyEquivalent: "")
+                it.target = self
+                it.representedObject = name
+                runningSub.addItem(it)
+            }
+        }
+        runningItem.submenu = runningSub
+        menu.addItem(runningItem)
+
+        menu.popUp(positioning: nil, at: NSPoint(x: 0, y: button.bounds.height + 2), in: button)
+    }
+
+    private func listNotableRunningProcesses() -> [String] {
+        var names = Set<String>()
+        for app in NSWorkspace.shared.runningApplications {
+            guard app.activationPolicy == .regular,
+                  let url = app.bundleURL else { continue }
+            if let exec = Bundle(url: url)?.infoDictionary?["CFBundleExecutable"] as? String, !exec.isEmpty {
+                names.insert(exec)
+            } else {
+                names.insert(url.deletingPathExtension().lastPathComponent)
+            }
+        }
+        // Also detect active common CLI binaries running under current user
+        let knownCLIs: Set<String> = ["claude", "codex", "agy", "gemini", "gh", "git", "uv", "pip", "brew", "curl", "python3", "node", "go", "cargo", "npm", "pnpm", "bun"]
+        let psOut = SingBoxBackend.shared.runProcess("/bin/ps", args: ["-u", NSUserName(), "-o", "comm="]).stdout
+        for line in psOut.split(separator: "\n") {
+            let base = URL(fileURLWithPath: String(line).trimmingCharacters(in: .whitespacesAndNewlines)).lastPathComponent
+            if knownCLIs.contains(base) {
+                names.insert(base)
+            }
+        }
+        names.remove("SFMBar")
+        names.remove("Finder")
+        return names.sorted { $0.localizedCaseInsensitiveCompare($1) == .orderedAscending }
+    }
+
+    private func appendPickedProcessName(_ name: String) {
+        let field = pendingAppPickerTargetIsProxy ? proxyAppsField! : directAppsField!
+        let merged = parseProcessNames(field.stringValue + ", " + name)
+        field.stringValue = merged.joined(separator: ", ")
+    }
+
+    @objc private func insertPickedProcessAction(_ sender: NSMenuItem) {
+        guard let name = sender.representedObject as? String, !name.isEmpty else { return }
+        appendPickedProcessName(name)
+    }
+
+    @objc private func pickAppBundleAction(_ sender: Any) {
         let panel = NSOpenPanel()
-        panel.title = "选择应用程序"
+        panel.title = "选择桌面应用 (.app)"
         panel.directoryURL = URL(fileURLWithPath: "/Applications")
         panel.allowedContentTypes = [.applicationBundle]
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
-        guard panel.runModal() == .OK, let url = panel.url else {
-            completion(nil)
-            return
-        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
         if let bundle = Bundle(url: url),
            let exec = bundle.infoDictionary?["CFBundleExecutable"] as? String,
            !exec.isEmpty {
-            completion(exec)
+            appendPickedProcessName(exec)
         } else {
-            completion(url.deletingPathExtension().lastPathComponent)
+            appendPickedProcessName(url.deletingPathExtension().lastPathComponent)
+        }
+    }
+
+    @objc private func pickCLIBinaryAction(_ sender: Any) {
+        let panel = NSOpenPanel()
+        panel.title = "选择 CLI 可执行文件"
+        let defaultDir = FileManager.default.fileExists(atPath: "/opt/homebrew/bin")
+            ? "/opt/homebrew/bin"
+            : "/usr/local/bin"
+        panel.directoryURL = URL(fileURLWithPath: defaultDir)
+        panel.showsHiddenFiles = true
+        panel.allowsMultipleSelection = false
+        panel.canChooseDirectories = false
+        panel.canChooseFiles = true
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let name = url.lastPathComponent
+        if !name.isEmpty {
+            appendPickedProcessName(name)
         }
     }
 
     @objc private func pickDirectAppClicked(_ sender: NSButton) {
-        pickAppExecutableName { name in
-            guard let name = name else { return }
-            let merged = parseProcessNames(directAppsField.stringValue + ", " + name)
-            directAppsField.stringValue = merged.joined(separator: ", ")
-        }
+        showAppAndCLIPickerMenu(from: sender, isProxy: false)
     }
 
     @objc private func pickProxyAppClicked(_ sender: NSButton) {
-        pickAppExecutableName { name in
-            guard let name = name else { return }
-            let merged = parseProcessNames(proxyAppsField.stringValue + ", " + name)
-            proxyAppsField.stringValue = merged.joined(separator: ", ")
-        }
+        showAppAndCLIPickerMenu(from: sender, isProxy: true)
     }
 
     private func parseDomains(_ raw: String) -> [String] {
@@ -1514,14 +1614,17 @@ final class ConfigManagerWindowController: NSWindowController {
     @objc private func applyAIDevPresetClicked(_ sender: NSButton) {
         let presetDirect = ["deepseek.com", "moonshot.cn", "bigmodel.cn", "volcengine.com", "feishu.cn"]
         let presetProxy = ["anthropic.com", "claude.ai", "openai.com", "chatgpt.com", "github.com", "huggingface.co"]
-        let presetDirectApps = ["WeChat", "TencentMeeting", "Feishu"]
+        let presetDirectApps = ["WeChat", "TencentMeeting", "Feishu", "DingTalk"]
+        let presetProxyApps = ["Claude", "ChatGPT", "Cursor", "Antigravity", "Codex", "claude", "codex", "agy", "gemini"]
         let mergedDirect = parseDomains(directTextView.string + "\n" + presetDirect.joined(separator: "\n"))
         let mergedProxy = parseDomains(proxyTextView.string + "\n" + presetProxy.joined(separator: "\n"))
         let mergedDirectApps = parseProcessNames(directAppsField.stringValue + ", " + presetDirectApps.joined(separator: ", "))
+        let mergedProxyApps = parseProcessNames(proxyAppsField.stringValue + ", " + presetProxyApps.joined(separator: ", "))
         directTextView.string = mergedDirect.joined(separator: "\n")
         proxyTextView.string = mergedProxy.joined(separator: "\n")
         directAppsField.stringValue = mergedDirectApps.joined(separator: ", ")
-        rulesStatusLabel.stringValue = "已填入 AI 研发分流预设，点击「保存并生效」应用"
+        proxyAppsField.stringValue = mergedProxyApps.joined(separator: ", ")
+        rulesStatusLabel.stringValue = "已填入 AI 应用与 CLI 研发预设，点击「保存并生效」应用"
         rulesStatusLabel.textColor = .secondaryLabelColor
     }
 

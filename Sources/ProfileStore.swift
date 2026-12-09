@@ -788,6 +788,20 @@ final class SingBoxBackend {
             }
         }
 
+        let buildAppPathRegexes: ([String]) -> [String] = { names in
+            names.compactMap { raw -> String? in
+                let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !trimmed.isEmpty else { return nil }
+                let clean = trimmed.hasSuffix(".app") ? String(trimmed.dropLast(4)) : trimmed
+                let escaped = NSRegularExpression.escapedPattern(for: clean)
+                return "(?i)/\(escaped)\\.app/"
+            }
+        }
+        let oldDirectAppRegexSet = Set(buildAppPathRegexes(prevDirectApps))
+        let newDirectAppRegexSet = Set(buildAppPathRegexes(directApps))
+        let oldProxyAppRegexSet = Set(buildAppPathRegexes(prevProxyApps))
+        let newProxyAppRegexSet = Set(buildAppPathRegexes(proxyApps))
+
         if var route = cfg["route"] as? [String: Any],
            var rules = route["rules"] as? [[String: Any]] {
             rules.removeAll { r in
@@ -812,25 +826,44 @@ final class SingBoxBackend {
                         return true
                     }
                 }
+                if let pr = r["process_path_regex"] as? [String] {
+                    let s = Set(pr)
+                    if ob == "DIRECT" && ((!oldDirectAppRegexSet.isEmpty && s == oldDirectAppRegexSet) || (!newDirectAppRegexSet.isEmpty && s == newDirectAppRegexSet)) {
+                        return true
+                    }
+                    if ob == primaryProxyTag && ((!oldProxyAppRegexSet.isEmpty && s == oldProxyAppRegexSet) || (!newProxyAppRegexSet.isEmpty && s == newProxyAppRegexSet)) {
+                        return true
+                    }
+                }
                 return false
             }
 
+            // Always insert AFTER sniff, hijack-dns, clash_mode, and private/localhost direct rules
+            // so forced-proxy apps/CLIs never break localhost, MCP servers, or LAN connections.
             var insertIdx = 0
             for (idx, r) in rules.enumerated() {
                 let act = r["action"] as? String ?? ""
-                if act == "sniff" || act == "hijack-dns" || r["clash_mode"] != nil {
-                    insertIdx = idx + 1
-                } else {
-                    break
+                let isPrivateIP = (r["ip_is_private"] as? Bool) == true
+                let isPrivateRuleSet = (r["rule_set"] as? [String]) == ["geosite-private"]
+                if act == "sniff" || act == "hijack-dns" || r["clash_mode"] != nil || isPrivateIP || isPrivateRuleSet {
+                    insertIdx = max(insertIdx, idx + 1)
                 }
             }
 
             var toInsert: [[String: Any]] = []
             if !directApps.isEmpty {
                 toInsert.append(["action": "route", "process_name": directApps, "outbound": "DIRECT"])
+                let regexes = buildAppPathRegexes(directApps)
+                if !regexes.isEmpty {
+                    toInsert.append(["action": "route", "process_path_regex": regexes, "outbound": "DIRECT"])
+                }
             }
             if !proxyApps.isEmpty {
                 toInsert.append(["action": "route", "process_name": proxyApps, "outbound": primaryProxyTag])
+                let regexes = buildAppPathRegexes(proxyApps)
+                if !regexes.isEmpty {
+                    toInsert.append(["action": "route", "process_path_regex": regexes, "outbound": primaryProxyTag])
+                }
             }
             if !directDomains.isEmpty {
                 toInsert.append(["action": "route", "domain_suffix": directDomains, "outbound": "DIRECT"])
