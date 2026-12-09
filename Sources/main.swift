@@ -178,6 +178,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         wsnc.addObserver(self, selector: #selector(handleSystemWake(_:)), name: NSWorkspace.screensDidWakeNotification, object: nil)
         wsnc.addObserver(self, selector: #selector(handleSystemWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
 
+        backend.seedBundledRuleSetsIfNeeded()
         refreshActiveProfileCache()
         syncGlobalHotKeys()
         startNetworkMonitor()
@@ -209,6 +210,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
             self?.runScheduledSubUpdateIfNeeded()
+            self?.runFailoverCheckIfNeeded()
+        }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 20.0) { [weak self] in
+            guard let self = self else { return }
+            self.backend.refreshLocalRuleSetsInBackgroundIfNeeded(preferProxy: self.state.isConnected)
         }
     }
 
@@ -816,14 +822,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 self.waitForAPIReady(expectConnected: false)
             }
             let newState = self.fetchStateSync(includeProxies: true)
+            if targetConnected && !newState.isConnected {
+                _ = self.backend.ctl("stop")
+                let reason = self.readLastKernelLogLine() ?? "请打开「连接与日志 → 内核日志」查看原因"
+                self.postSystemNotification(title: "SFMBar · 代理启动失败", body: reason)
+            }
             DispatchQueue.main.async {
                 self.state = newState
                 self.userExpectedConnected = newState.isConnected
                 self.isToggling = false
                 self.updateConnectionIcon(connected: newState.isConnected)
                 self.updateToolTipIfNeeded(up: self.lastUpRate, down: self.lastDownRate)
+                if targetConnected && newState.isConnected {
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
+                        self?.runFailoverCheckIfNeeded()
+                    }
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 20.0) { [weak self] in
+                        guard let self = self else { return }
+                        self.backend.refreshLocalRuleSetsInBackgroundIfNeeded(preferProxy: true)
+                    }
+                }
             }
         }
+    }
+
+    private func readLastKernelLogLine() -> String? {
+        guard let raw = try? String(contentsOfFile: backend.logFilePath, encoding: .utf8),
+              let last = raw.split(separator: "\n")
+                .map({ String($0).trimmingCharacters(in: .whitespacesAndNewlines) })
+                .last(where: { !$0.isEmpty }) else {
+            return nil
+        }
+        return String(last.prefix(140))
     }
 
     func userNotificationCenter(

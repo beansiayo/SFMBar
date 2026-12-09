@@ -13,6 +13,7 @@ dist/
 *.dSYM/
 *.iconset/
 Resources/sing-box
+Resources/rule-sets/
 
 # Xcode & Swift
 .build/

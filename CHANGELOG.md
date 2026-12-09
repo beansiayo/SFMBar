@@ -2,6 +2,13 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.2] - 2026-12-09
+
+### Fixed & Improved
+- **Zero-Wait Offline Rule-Sets (`内置本地 .srs 规则集`)**: Release packages now bundle the 8 standard SagerNet `.srs` rule-sets (~1.2 MB) inside `SFMBar.app/Contents/Resources/rule-sets/`. `SFMBar` automatically resolves matching remote rule-sets to local files in `active.json` and refreshes them quietly every 72h in the background—eliminating new-machine startup `FATAL` failures from GitHub 503 or unreachable default nodes.
+- **Immediate Startup Failure Alert & Initial Failover**: If `sing-box` fails to start, SFMBar now immediately clears DNS and shows the exact error notification; on successful startup, runs a lightweight initial failover check after 8 seconds to automatically switch away from dead default nodes.
+- **Remote Subscription Auto-Optimization**: Automatically clamps oversized `tun.mtu` (>1500) to `1500` and routes `default_domain_resolver` through direct `cn` DNS when optimizing subscriptions.
+
 ## [1.1.1] - 2026-12-09
 
 ### Fixed & Improved

@@ -41,6 +41,11 @@ if [[ -f "$BUNDLE_SB" ]]; then
   chmod +x "$APP_PATH/Contents/Resources/sing-box"
 fi
 
+if [[ -d "$ROOT_DIR/Resources/rule-sets" ]]; then
+  mkdir -p "$APP_PATH/Contents/Resources/rule-sets"
+  cp -f "$ROOT_DIR/Resources/rule-sets"/*.srs "$APP_PATH/Contents/Resources/rule-sets/" 2>/dev/null || true
+fi
+
 if [[ "$LAUNCH" == "true" ]]; then
   pkill -x SFMBar 2>/dev/null || true
   sleep 0.3

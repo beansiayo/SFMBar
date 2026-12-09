@@ -43,6 +43,17 @@ jobs:
           lipo -info Resources/sing-box
           echo "SING_BOX_VERSION=${SB_VER}" >> "$GITHUB_ENV"
 
+      - name: Bundle standard SagerNet rule-sets (.srs)
+        run: |
+          mkdir -p Resources/rule-sets
+          GEOSITE_BASE="https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set"
+          GEOIP_BASE="https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set"
+          for name in geosite-private geosite-cn geosite-geolocation-!cn geosite-category-ai-!cn geosite-category-ads-all geosite-apple@cn geosite-microsoft@cn; do
+            curl -fsSL --retry 3 "${GEOSITE_BASE}/${name}.srs" -o "Resources/rule-sets/${name}.srs"
+          done
+          curl -fsSL --retry 3 "${GEOIP_BASE}/geoip-cn.srs" -o "Resources/rule-sets/geoip-cn.srs"
+          ls -lh Resources/rule-sets/
+
       - name: Build Universal release archive
         env:
           SIGN_IDENTITY: ""
@@ -56,6 +67,8 @@ jobs:
           test -x build/SFMBar.app/Contents/Resources/sing-box
           lipo -info build/SFMBar.app/Contents/Resources/sing-box | grep -q "arm64"
           lipo -info build/SFMBar.app/Contents/Resources/sing-box | grep -q "x86_64"
+          test -s build/SFMBar.app/Contents/Resources/rule-sets/geosite-cn.srs
+          test -s build/SFMBar.app/Contents/Resources/rule-sets/geoip-cn.srs
           codesign --verify --deep --strict build/SFMBar.app
 
       - name: Publish GitHub Release

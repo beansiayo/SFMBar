@@ -8,6 +8,7 @@ final class SingBoxBackend {
 
     let appDir: String
     let configsDir: String
+    let ruleSetsDir: String
     let profilesFile: String
     let activeConfigPath: String
     let cacheDBPath: String
@@ -41,11 +42,13 @@ final class SingBoxBackend {
             : (NSHomeDirectory() + "/Library/Application Support/SFMBar")
         self.appDir = base
         self.configsDir = base + "/configs"
+        self.ruleSetsDir = base + "/rule-sets"
         self.profilesFile = base + "/profiles.json"
         self.activeConfigPath = base + "/active.json"
         self.cacheDBPath = base + "/cache.db"
         self.logFilePath = base + "/sing-box.log"
         try? FileManager.default.createDirectory(atPath: configsDir, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: ruleSetsDir, withIntermediateDirectories: true)
     }
 
     var singBoxBinaryPath: String? {
@@ -443,6 +446,10 @@ final class SingBoxBackend {
             obj = applyLandingProxyObject(obj, landing: landing)
             modified = true
         }
+        if let patchedRS = resolveBundledLocalRuleSets(obj) {
+            obj = patchedRS
+            modified = true
+        }
         if let patched = replaceLocalDNSForMacOSTUN(obj) {
             obj = patched
             modified = true
@@ -453,6 +460,132 @@ final class SingBoxBackend {
             return nil
         }
         return encoded
+    }
+
+    static let standardRuleSetURLs: [String: [String]] = [
+        "geosite-private": [
+            "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-private.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-private.srs"
+        ],
+        "geosite-cn": [
+            "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-cn.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-cn.srs"
+        ],
+        "geoip-cn": [
+            "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geoip@rule-set/geoip-cn.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geoip/rule-set/geoip-cn.srs"
+        ],
+        "geosite-geolocation-!cn": [
+            "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-geolocation-!cn.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-geolocation-!cn.srs"
+        ],
+        "geosite-category-ai-!cn": [
+            "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ai-!cn.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ai-!cn.srs"
+        ],
+        "geosite-category-ads-all": [
+            "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-category-ads-all.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-category-ads-all.srs"
+        ],
+        "geosite-apple@cn": [
+            "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-apple@cn.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-apple@cn.srs"
+        ],
+        "geosite-microsoft@cn": [
+            "https://testingcf.jsdelivr.net/gh/SagerNet/sing-geosite@rule-set/geosite-microsoft@cn.srs",
+            "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-microsoft@cn.srs"
+        ]
+    ]
+
+    /// Copies pre-bundled .srs rule-sets from SFMBar.app/Contents/Resources/rule-sets/ into user data dir if missing.
+    func seedBundledRuleSetsIfNeeded() {
+        let fm = FileManager.default
+        try? fm.createDirectory(atPath: ruleSetsDir, withIntermediateDirectories: true)
+        guard let resURL = Bundle.main.resourceURL else { return }
+        let bundledDir = resURL.appendingPathComponent("rule-sets", isDirectory: true)
+        guard let files = try? fm.contentsOfDirectory(atPath: bundledDir.path) else { return }
+        for f in files where f.hasSuffix(".srs") {
+            let dst = ruleSetsDir + "/" + f
+            if !fm.fileExists(atPath: dst) {
+                let src = bundledDir.appendingPathComponent(f).path
+                try? fm.copyItem(atPath: src, toPath: dst)
+            }
+        }
+    }
+
+    /// Rewrites remote rule-sets in runtime active.json to local .srs files whenever available,
+    /// eliminating startup FATAL failures caused by GitHub 503 or unreachable default nodes on new Macs.
+    func resolveBundledLocalRuleSets(_ rawCfg: [String: Any]) -> [String: Any]? {
+        seedBundledRuleSetsIfNeeded()
+        guard var route = rawCfg["route"] as? [String: Any],
+              var ruleSets = route["rule_set"] as? [[String: Any]] else {
+            return nil
+        }
+
+        let fm = FileManager.default
+        var changed = false
+        for i in 0..<ruleSets.count {
+            guard (ruleSets[i]["type"] as? String) == "remote",
+                  let tag = ruleSets[i]["tag"] as? String, !tag.isEmpty else { continue }
+            var localCandidate = ruleSetsDir + "/\(tag).srs"
+            if !fm.fileExists(atPath: localCandidate),
+               let urlStr = ruleSets[i]["url"] as? String,
+               let fileName = URL(string: urlStr)?.lastPathComponent,
+               fileName.hasSuffix(".srs") {
+                localCandidate = ruleSetsDir + "/" + fileName
+            }
+            if let attrs = try? fm.attributesOfItem(atPath: localCandidate),
+               let size = attrs[.size] as? NSNumber, size.intValue > 64 {
+                ruleSets[i] = [
+                    "type": "local",
+                    "tag": tag,
+                    "format": "binary",
+                    "path": localCandidate
+                ]
+                changed = true
+            }
+        }
+        guard changed else { return nil }
+        route["rule_set"] = ruleSets
+        var cfg = rawCfg
+        cfg["route"] = route
+        return cfg
+    }
+
+    /// Quietly refreshes stale (>72h) local .srs rule-sets in background without ever blocking startup.
+    func refreshLocalRuleSetsInBackgroundIfNeeded(preferProxy: Bool) {
+        DispatchQueue.global(qos: .background).async {
+            self.seedBundledRuleSetsIfNeeded()
+            let fm = FileManager.default
+            let now = Date()
+            let staleInterval: TimeInterval = 72 * 3600
+
+            for (tag, urls) in Self.standardRuleSetURLs {
+                let dst = self.ruleSetsDir + "/\(tag).srs"
+                if let attrs = try? fm.attributesOfItem(atPath: dst),
+                   let mod = attrs[.modificationDate] as? Date,
+                   let size = attrs[.size] as? NSNumber,
+                   size.intValue > 64,
+                   now.timeIntervalSince(mod) < staleInterval {
+                    continue
+                }
+                let modes = preferProxy ? [false, true] : [false]
+                var updated = false
+                for urlStr in urls {
+                    guard let url = URL(string: urlStr) else { continue }
+                    for useProxy in modes {
+                        let res = self.performSubscriptionRequestSync(url: url, method: "GET", useProxy: useProxy)
+                        if let http = res.response, http.statusCode == 200,
+                           let data = res.data, data.count > 64 {
+                            try? data.write(to: URL(fileURLWithPath: dst), options: .atomic)
+                            updated = true
+                            break
+                        }
+                    }
+                    if updated { break }
+                }
+            }
+        }
     }
 
     static let aiLandingTag = "SFMBar-AI-Landing"
@@ -754,6 +887,9 @@ final class SingBoxBackend {
             for i in 0..<inbounds.count {
                 if (inbounds[i]["type"] as? String) == "tun" {
                     if applyOptimizations {
+                        if let mtu = inbounds[i]["mtu"] as? Int, mtu > 1500 {
+                            inbounds[i]["mtu"] = 1500
+                        }
                         inbounds[i]["route_exclude_address"] = [
                             "10.0.0.0/8",
                             "172.16.0.0/15",
@@ -799,14 +935,26 @@ final class SingBoxBackend {
         }
 
         // Prevent sing-box 1.14 http_client vs deprecated download_detour conflict on rule_sets
-        if var route = cfg["route"] as? [String: Any],
-           var ruleSets = route["rule_set"] as? [[String: Any]] {
-            for i in 0..<ruleSets.count {
-                if ruleSets[i]["http_client"] != nil || route["default_http_client"] != nil {
-                    ruleSets[i].removeValue(forKey: "download_detour")
+        if var route = cfg["route"] as? [String: Any] {
+            if var ruleSets = route["rule_set"] as? [[String: Any]] {
+                for i in 0..<ruleSets.count {
+                    if ruleSets[i]["http_client"] != nil || route["default_http_client"] != nil {
+                        ruleSets[i].removeValue(forKey: "download_detour")
+                    }
+                }
+                route["rule_set"] = ruleSets
+            }
+            if applyOptimizations,
+               let dns = cfg["dns"] as? [String: Any],
+               let servers = dns["servers"] as? [[String: Any]],
+               servers.contains(where: { ($0["tag"] as? String) == "cn" }) {
+                if let ddr = route["default_domain_resolver"] as? [String: Any],
+                   (ddr["server"] as? String) == "remote" {
+                    route["default_domain_resolver"] = ["server": "cn"]
+                } else if (route["default_domain_resolver"] as? String) == "remote" {
+                    route["default_domain_resolver"] = ["server": "cn"]
                 }
             }
-            route["rule_set"] = ruleSets
             cfg["route"] = route
         }
 
