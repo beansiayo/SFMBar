@@ -109,6 +109,115 @@ enum LandingProtocol: String, Codable, CaseIterable {
     }
 }
 
+struct HotkeyShortcut: Codable, Equatable {
+    static let cmdMask: UInt32 = 0x0100      // Carbon cmdKey
+    static let shiftMask: UInt32 = 0x0200    // Carbon shiftKey
+    static let optionMask: UInt32 = 0x0800   // Carbon optionKey
+    static let controlMask: UInt32 = 0x1000  // Carbon controlKey
+
+    var keyCode: UInt32
+    var carbonModifiers: UInt32
+
+    static let defaultToggleProxy = HotkeyShortcut(keyCode: 35, carbonModifiers: optionMask | cmdMask)      // ⌥⌘P
+    static let defaultOpenDiagnostics = HotkeyShortcut(keyCode: 2, carbonModifiers: optionMask | cmdMask)   // ⌥⌘D
+
+    static func carbonModifiers(from flags: NSEvent.ModifierFlags) -> UInt32 {
+        var m: UInt32 = 0
+        if flags.contains(.control) { m |= controlMask }
+        if flags.contains(.option) { m |= optionMask }
+        if flags.contains(.shift) { m |= shiftMask }
+        if flags.contains(.command) { m |= cmdMask }
+        return m
+    }
+
+    var displayString: String {
+        var s = ""
+        if (carbonModifiers & Self.controlMask) != 0 { s += "⌃" }
+        if (carbonModifiers & Self.optionMask) != 0 { s += "⌥" }
+        if (carbonModifiers & Self.shiftMask) != 0 { s += "⇧" }
+        if (carbonModifiers & Self.cmdMask) != 0 { s += "⌘" }
+        s += Self.keyLabel(for: keyCode)
+        return s
+    }
+
+    static func isFunctionKey(_ code: UInt32) -> Bool {
+        let fKeys: Set<UInt32> = [122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111]
+        return fKeys.contains(code)
+    }
+
+    static func keyLabel(for code: UInt32) -> String {
+        switch code {
+        case 0: return "A"
+        case 1: return "S"
+        case 2: return "D"
+        case 3: return "F"
+        case 4: return "H"
+        case 5: return "G"
+        case 6: return "Z"
+        case 7: return "X"
+        case 8: return "C"
+        case 9: return "V"
+        case 11: return "B"
+        case 12: return "Q"
+        case 13: return "W"
+        case 14: return "E"
+        case 15: return "R"
+        case 16: return "Y"
+        case 17: return "T"
+        case 18: return "1"
+        case 19: return "2"
+        case 20: return "3"
+        case 21: return "4"
+        case 22: return "6"
+        case 23: return "5"
+        case 24: return "="
+        case 25: return "9"
+        case 26: return "7"
+        case 27: return "-"
+        case 28: return "8"
+        case 29: return "0"
+        case 30: return "]"
+        case 31: return "O"
+        case 32: return "U"
+        case 33: return "["
+        case 34: return "I"
+        case 35: return "P"
+        case 36: return "↩"
+        case 37: return "L"
+        case 38: return "J"
+        case 39: return "'"
+        case 40: return "K"
+        case 41: return ";"
+        case 42: return "\\"
+        case 43: return ","
+        case 44: return "/"
+        case 45: return "N"
+        case 46: return "M"
+        case 47: return "."
+        case 48: return "⇥"
+        case 49: return "Space"
+        case 50: return "`"
+        case 122: return "F1"
+        case 120: return "F2"
+        case 99: return "F3"
+        case 118: return "F4"
+        case 96: return "F5"
+        case 97: return "F6"
+        case 98: return "F7"
+        case 100: return "F8"
+        case 101: return "F9"
+        case 109: return "F10"
+        case 103: return "F11"
+        case 111: return "F12"
+        case 123: return "←"
+        case 124: return "→"
+        case 125: return "↓"
+        case 126: return "↑"
+        default: return "Key\(code)"
+        }
+    }
+}
+
 struct LandingProxyConfig: Codable, Equatable {
     var enabled: Bool = false
     var proto: LandingProtocol = .socks5
@@ -218,6 +327,44 @@ final class AppSettings {
     var globalHotkeysEnabled: Bool {
         get { defaults.object(forKey: "globalHotkeysEnabled") == nil ? true : defaults.bool(forKey: "globalHotkeysEnabled") }
         set { defaults.set(newValue, forKey: "globalHotkeysEnabled") }
+    }
+
+    var toggleProxyShortcut: HotkeyShortcut? {
+        get {
+            guard defaults.object(forKey: "toggleProxyShortcut") != nil else {
+                return .defaultToggleProxy
+            }
+            guard let data = defaults.data(forKey: "toggleProxyShortcut"), !data.isEmpty else {
+                return nil
+            }
+            return try? JSONDecoder().decode(HotkeyShortcut.self, from: data)
+        }
+        set {
+            if let v = newValue, let data = try? JSONEncoder().encode(v) {
+                defaults.set(data, forKey: "toggleProxyShortcut")
+            } else {
+                defaults.set(Data(), forKey: "toggleProxyShortcut")
+            }
+        }
+    }
+
+    var openDiagnosticsShortcut: HotkeyShortcut? {
+        get {
+            guard defaults.object(forKey: "openDiagnosticsShortcut") != nil else {
+                return .defaultOpenDiagnostics
+            }
+            guard let data = defaults.data(forKey: "openDiagnosticsShortcut"), !data.isEmpty else {
+                return nil
+            }
+            return try? JSONDecoder().decode(HotkeyShortcut.self, from: data)
+        }
+        set {
+            if let v = newValue, let data = try? JSONEncoder().encode(v) {
+                defaults.set(data, forKey: "openDiagnosticsShortcut")
+            } else {
+                defaults.set(Data(), forKey: "openDiagnosticsShortcut")
+            }
+        }
     }
 
     var landingProxy: LandingProxyConfig {

@@ -12,10 +12,17 @@ final class GlobalHotKeyManager {
     private var handlers: [UInt32: () -> Void] = [:]
     private let signature: OSType = 0x53464D42 // "SFMB"
 
-    func registerAll(onToggleProxy: @escaping () -> Void, onOpenDiagnostics: @escaping () -> Void) {
+    func registerAll(
+        toggleShortcut: HotkeyShortcut?,
+        diagnosticsShortcut: HotkeyShortcut?,
+        onToggleProxy: @escaping () -> Void,
+        onOpenDiagnostics: @escaping () -> Void
+    ) {
         unregisterAll()
-        handlers[1] = onToggleProxy
-        handlers[2] = onOpenDiagnostics
+        guard toggleShortcut != nil || diagnosticsShortcut != nil else { return }
+
+        if toggleShortcut != nil { handlers[1] = onToggleProxy }
+        if diagnosticsShortcut != nil { handlers[2] = onOpenDiagnostics }
 
         var eventSpec = EventTypeSpec(
             eventClass: OSType(kEventClassKeyboard),
@@ -48,9 +55,12 @@ final class GlobalHotKeyManager {
             &eventHandlerRef
         )
 
-        let modifiers = UInt32(optionKey | cmdKey)
-        registerOne(id: 1, keyCode: UInt32(kVK_ANSI_P), modifiers: modifiers)
-        registerOne(id: 2, keyCode: UInt32(kVK_ANSI_D), modifiers: modifiers)
+        if let sc = toggleShortcut {
+            registerOne(id: 1, keyCode: sc.keyCode, modifiers: sc.carbonModifiers)
+        }
+        if let sc = diagnosticsShortcut {
+            registerOne(id: 2, keyCode: sc.keyCode, modifiers: sc.carbonModifiers)
+        }
     }
 
     private func registerOne(id: UInt32, keyCode: UInt32, modifiers: UInt32) {
@@ -207,8 +217,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func syncGlobalHotKeys() {
-        if AppSettings.shared.globalHotkeysEnabled {
+        let s = AppSettings.shared
+        if s.globalHotkeysEnabled {
             hotKeyManager.registerAll(
+                toggleShortcut: s.toggleProxyShortcut,
+                diagnosticsShortcut: s.openDiagnosticsShortcut,
                 onToggleProxy: { [weak self] in self?.toggleProxy() },
                 onOpenDiagnostics: { [weak self] in self?.openDiagnosticsWindow(tab: 0) }
             )
@@ -542,6 +555,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 },
                 onHotkeysChanged: { [weak self] in
                     self?.syncGlobalHotKeys()
+                },
+                onHotkeyRecordingChanged: { [weak self] isRecording in
+                    if isRecording {
+                        self?.hotKeyManager.unregisterAll()
+                    } else {
+                        self?.syncGlobalHotKeys()
+                    }
                 }
             )
         } else {

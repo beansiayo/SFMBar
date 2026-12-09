@@ -82,9 +82,151 @@ private func makeStyledVerticalList(_ views: [NSView]) -> NSView {
     return stack
 }
 
+// MARK: - Interactive Global Shortcut Recorder
+
+final class ShortcutRecorderView: NSView {
+    var shortcut: HotkeyShortcut? {
+        didSet { updateAppearance() }
+    }
+    var isEnabled: Bool = true {
+        didSet {
+            if !isEnabled { stopRecording() }
+            updateAppearance()
+        }
+    }
+    var onShortcutChanged: ((HotkeyShortcut?) -> Void)?
+    var onRecordingStateChanged: ((Bool) -> Void)?
+
+    private var isRecording = false
+    private var keyMonitor: Any?
+    private let recordBtn = NSButton(title: "", target: nil, action: nil)
+    private let clearBtn = NSButton(title: "×", target: nil, action: nil)
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        translatesAutoresizingMaskIntoConstraints = false
+
+        recordBtn.bezelStyle = .rounded
+        recordBtn.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .medium)
+        recordBtn.target = self
+        recordBtn.action = #selector(recordBtnClicked(_:))
+        recordBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        clearBtn.bezelStyle = .inline
+        clearBtn.isBordered = false
+        clearBtn.font = NSFont.systemFont(ofSize: 13, weight: .medium)
+        clearBtn.contentTintColor = .secondaryLabelColor
+        clearBtn.target = self
+        clearBtn.action = #selector(clearBtnClicked(_:))
+        clearBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        addSubview(recordBtn)
+        addSubview(clearBtn)
+        NSLayoutConstraint.activate([
+            heightAnchor.constraint(equalToConstant: 24),
+            recordBtn.leadingAnchor.constraint(equalTo: leadingAnchor),
+            recordBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
+            recordBtn.widthAnchor.constraint(equalToConstant: 132),
+            clearBtn.leadingAnchor.constraint(equalTo: recordBtn.trailingAnchor, constant: 4),
+            clearBtn.trailingAnchor.constraint(equalTo: trailingAnchor),
+            clearBtn.centerYAnchor.constraint(equalTo: centerYAnchor),
+            clearBtn.widthAnchor.constraint(equalToConstant: 18)
+        ])
+        updateAppearance()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    deinit {
+        stopRecording()
+    }
+
+    func stopRecording() {
+        guard isRecording else { return }
+        isRecording = false
+        if let m = keyMonitor {
+            NSEvent.removeMonitor(m)
+            keyMonitor = nil
+        }
+        onRecordingStateChanged?(false)
+        updateAppearance()
+    }
+
+    private func startRecording() {
+        guard isEnabled, !isRecording else { return }
+        isRecording = true
+        onRecordingStateChanged?(true)
+        updateAppearance()
+
+        keyMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+            guard let self = self, self.isRecording else { return event }
+            let code = UInt32(event.keyCode)
+            let flags = event.modifierFlags.intersection([.command, .option, .control, .shift])
+
+            // Esc cancels recording
+            if code == 53 && flags.isEmpty {
+                self.stopRecording()
+                return nil
+            }
+            // Delete / Forward-Delete without modifiers clears shortcut
+            if (code == 51 || code == 117) && flags.isEmpty {
+                self.shortcut = nil
+                self.stopRecording()
+                self.onShortcutChanged?(nil)
+                return nil
+            }
+
+            let carbonMods = HotkeyShortcut.carbonModifiers(from: flags)
+            let hasPrimaryMod = (carbonMods & (HotkeyShortcut.cmdMask | HotkeyShortcut.optionMask | HotkeyShortcut.controlMask)) != 0
+            guard hasPrimaryMod || HotkeyShortcut.isFunctionKey(code) else {
+                NSSound.beep()
+                return nil
+            }
+
+            let recorded = HotkeyShortcut(keyCode: code, carbonModifiers: carbonMods)
+            self.shortcut = recorded
+            self.stopRecording()
+            self.onShortcutChanged?(recorded)
+            return nil
+        }
+    }
+
+    private func updateAppearance() {
+        recordBtn.isEnabled = isEnabled
+        clearBtn.isEnabled = isEnabled
+        if isRecording {
+            recordBtn.title = "请按下组合键…"
+            recordBtn.contentTintColor = .controlAccentColor
+            clearBtn.isHidden = true
+        } else if let s = shortcut {
+            recordBtn.title = s.displayString
+            recordBtn.contentTintColor = isEnabled ? .labelColor : .tertiaryLabelColor
+            clearBtn.isHidden = !isEnabled
+        } else {
+            recordBtn.title = "点击录制"
+            recordBtn.contentTintColor = .secondaryLabelColor
+            clearBtn.isHidden = true
+        }
+    }
+
+    @objc private func recordBtnClicked(_ sender: NSButton) {
+        if isRecording {
+            stopRecording()
+        } else {
+            startRecording()
+        }
+    }
+
+    @objc private func clearBtnClicked(_ sender: NSButton) {
+        stopRecording()
+        shortcut = nil
+        onShortcutChanged?(nil)
+    }
+}
+
 // MARK: - Native Settings Window
 
-final class SettingsWindowController: NSWindowController {
+final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private let onSettingsChanged: () -> Void
     private let onPreviewDemo: () -> Void
     private let isLoginItemEnabled: () -> Bool
@@ -96,12 +238,24 @@ final class SettingsWindowController: NSWindowController {
     private let onKernelUpgraded: () -> Void
     private let onIPv6ModeChanged: () -> Void
     private let onHotkeysChanged: () -> Void
+    private let onHotkeyRecordingChanged: (Bool) -> Void
+
+    private var tabSegment: NSSegmentedControl!
+    private var rootStack: NSStackView!
+    private var appearPane: NSStackView!
+    private var generalPane: NSStackView!
+    private var hotkeysPane: NSStackView!
+    private var kernelPane: NSStackView!
 
     private var loginSwitch: NSSwitch!
     private var autoStartProxySwitch: NSSwitch!
     private var flushNetworkSwitch: NSSwitch!
     private var autoFailoverSwitch: NSSwitch!
     private var hotkeysSwitch: NSSwitch!
+    private var toggleHotkeyRecorder: ShortcutRecorderView!
+    private var diagHotkeyRecorder: ShortcutRecorderView!
+    private var hotkeyHintLabel: NSTextField!
+    private var resetHotkeysBtn: NSButton!
     private var ipv6ModePopup: NSPopUpButton!
     private var autoUpdatePopup: NSPopUpButton!
     private var speedStylePopup: NSPopUpButton!
@@ -139,7 +293,8 @@ final class SettingsWindowController: NSWindowController {
         isProxyConnected: @escaping () -> Bool,
         onKernelUpgraded: @escaping () -> Void,
         onIPv6ModeChanged: @escaping () -> Void = {},
-        onHotkeysChanged: @escaping () -> Void = {}
+        onHotkeysChanged: @escaping () -> Void = {},
+        onHotkeyRecordingChanged: @escaping (Bool) -> Void = { _ in }
     ) {
         self.onSettingsChanged = onSettingsChanged
         self.onPreviewDemo = onPreviewDemo
@@ -152,9 +307,10 @@ final class SettingsWindowController: NSWindowController {
         self.onKernelUpgraded = onKernelUpgraded
         self.onIPv6ModeChanged = onIPv6ModeChanged
         self.onHotkeysChanged = onHotkeysChanged
+        self.onHotkeyRecordingChanged = onHotkeyRecordingChanged
 
         let window = NSWindow(
-            contentRect: NSRect(x: 0, y: 0, width: 404, height: 472),
+            contentRect: NSRect(x: 0, y: 0, width: 428, height: 320),
             styleMask: [.titled, .closable],
             backing: .buffered,
             defer: false
@@ -164,8 +320,11 @@ final class SettingsWindowController: NSWindowController {
         window.center()
 
         super.init(window: window)
+        window.delegate = self
         buildUI()
         syncFromState()
+        updateActiveTab(animate: false)
+        window.center()
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -174,10 +333,30 @@ final class SettingsWindowController: NSWindowController {
         syncFromState()
     }
 
+    func selectTab(_ index: Int) {
+        guard index >= 0, index < tabSegment.segmentCount else { return }
+        tabSegment.selectedSegment = index
+        updateActiveTab(animate: false)
+    }
+
+    func windowWillClose(_ notification: Notification) {
+        stopAllShortcutRecording()
+    }
+
+    private func stopAllShortcutRecording() {
+        toggleHotkeyRecorder?.stopRecording()
+        diagHotkeyRecorder?.stopRecording()
+    }
+
     private func buildUI() {
         guard let contentView = window?.contentView else { return }
 
-        // --- Section 1: Appearance & Traffic ---
+        tabSegment = NSSegmentedControl(labels: ["外观", "通用", "快捷键", "内核"], trackingMode: .selectOne, target: self, action: #selector(settingsTabChanged(_:)))
+        tabSegment.selectedSegment = 0
+        tabSegment.segmentDistribution = .fillEqually
+        tabSegment.translatesAutoresizingMaskIntoConstraints = false
+
+        // --- Tab 0: Appearance & Traffic ---
         iconPopup = NSPopUpButton()
         iconPopup.target = self
         iconPopup.action = #selector(iconChanged(_:))
@@ -205,7 +384,7 @@ final class SettingsWindowController: NSWindowController {
         let demoBtn = NSButton(title: "预览 3 秒", target: self, action: #selector(previewClicked(_:)))
         demoBtn.bezelStyle = .rounded
 
-        let appearStack = makeStyledVerticalList([
+        let appearCard = makeStyledCard(wrapping: makeStyledVerticalList([
             makeStyledRow(title: "图标样式", control: iconPopup),
             makeStyledDivider(),
             makeStyledRow(title: "流量指示", control: trafficStylePopup),
@@ -215,10 +394,16 @@ final class SettingsWindowController: NSWindowController {
             makeStyledRow(title: "网速样式", control: speedStylePopup),
             makeStyledDivider(),
             makeStyledRow(title: "效果预览", control: demoBtn)
-        ])
-        let appearCard = makeStyledCard(wrapping: appearStack)
+        ]))
+        let appearTitle = makeStyledSectionTitle("菜单栏外观与流量")
+        appearPane = NSStackView(views: [appearTitle, appearCard])
+        appearPane.orientation = .vertical
+        appearPane.alignment = .leading
+        appearPane.spacing = 6
+        appearPane.translatesAutoresizingMaskIntoConstraints = false
+        appearCard.widthAnchor.constraint(equalTo: appearPane.widthAnchor).isActive = true
 
-        // --- Section 2: General ---
+        // --- Tab 1: General & Network ---
         loginSwitch = NSSwitch()
         loginSwitch.controlSize = .small
         loginSwitch.target = self
@@ -238,11 +423,6 @@ final class SettingsWindowController: NSWindowController {
         autoFailoverSwitch.controlSize = .small
         autoFailoverSwitch.target = self
         autoFailoverSwitch.action = #selector(autoFailoverChanged(_:))
-
-        hotkeysSwitch = NSSwitch()
-        hotkeysSwitch.controlSize = .small
-        hotkeysSwitch.target = self
-        hotkeysSwitch.action = #selector(hotkeysSwitchChanged(_:))
 
         ipv6ModePopup = NSPopUpButton()
         ipv6ModePopup.target = self
@@ -272,30 +452,121 @@ final class SettingsWindowController: NSWindowController {
         speedURLPopup.addItems(withTitles: ["Cloudflare", "Google"])
         speedURLPopup.widthAnchor.constraint(equalToConstant: 150).isActive = true
 
-        let genStack = makeStyledVerticalList([
+        let launchSubCard = makeStyledCard(wrapping: makeStyledVerticalList([
             makeStyledRow(title: "开机自动启动", control: loginSwitch),
             makeStyledDivider(),
             makeStyledRow(title: "启动时自动开启代理", control: autoStartProxySwitch),
-            makeStyledDivider(),
-            makeStyledRow(title: "网络切换时清理旧连接", control: flushNetworkSwitch),
-            makeStyledDivider(),
-            makeStyledRow(title: "节点故障自动切换", control: autoFailoverSwitch),
-            makeStyledDivider(),
-            makeStyledRow(title: "全局快捷键 ⌥⌘P / ⌥⌘D", control: hotkeysSwitch),
-            makeStyledDivider(),
-            makeStyledRow(title: "IPv6 策略", control: ipv6ModePopup),
             makeStyledDivider(),
             makeStyledRow(title: "自动更新订阅", control: autoUpdatePopup),
             makeStyledDivider(),
             makeStyledRow(title: "更新时自动优化配置", control: autoOptimizeSwitch),
             makeStyledDivider(),
-            makeStyledRow(title: "更新后自动重载代理", control: autoReloadSwitch),
+            makeStyledRow(title: "更新后自动重载代理", control: autoReloadSwitch)
+        ]))
+        let netCard = makeStyledCard(wrapping: makeStyledVerticalList([
+            makeStyledRow(title: "网络切换时清理旧连接", control: flushNetworkSwitch),
+            makeStyledDivider(),
+            makeStyledRow(title: "节点故障自动切换", control: autoFailoverSwitch),
+            makeStyledDivider(),
+            makeStyledRow(title: "IPv6 策略", control: ipv6ModePopup),
             makeStyledDivider(),
             makeStyledRow(title: "测速地址", control: speedURLPopup)
-        ])
-        let genCard = makeStyledCard(wrapping: genStack)
+        ]))
+        let genSec1 = makeStyledSectionTitle("启动与订阅")
+        let genSec2 = makeStyledSectionTitle("网络与测速")
+        generalPane = NSStackView(views: [genSec1, launchSubCard, genSec2, netCard])
+        generalPane.orientation = .vertical
+        generalPane.alignment = .leading
+        generalPane.spacing = 6
+        generalPane.setCustomSpacing(12, after: launchSubCard)
+        generalPane.translatesAutoresizingMaskIntoConstraints = false
+        launchSubCard.widthAnchor.constraint(equalTo: generalPane.widthAnchor).isActive = true
+        netCard.widthAnchor.constraint(equalTo: generalPane.widthAnchor).isActive = true
 
-        // --- Section 3: Native Kernel & Configs ---
+        // --- Tab 2: Customizable Global Hotkeys ---
+        hotkeysSwitch = NSSwitch()
+        hotkeysSwitch.controlSize = .small
+        hotkeysSwitch.target = self
+        hotkeysSwitch.action = #selector(hotkeysSwitchChanged(_:))
+
+        toggleHotkeyRecorder = ShortcutRecorderView()
+        toggleHotkeyRecorder.onRecordingStateChanged = { [weak self] recording in
+            if recording { self?.diagHotkeyRecorder.stopRecording() }
+            self?.onHotkeyRecordingChanged(recording)
+        }
+        toggleHotkeyRecorder.onShortcutChanged = { [weak self] next in
+            guard let self = self else { return }
+            if let next = next, next == AppSettings.shared.openDiagnosticsShortcut {
+                AppSettings.shared.openDiagnosticsShortcut = nil
+                self.diagHotkeyRecorder.shortcut = nil
+                self.hotkeyHintLabel.stringValue = "与另一项重复，已自动清空原冲突快捷键"
+            } else {
+                self.hotkeyHintLabel.stringValue = "点击按钮后直接按下组合键，按 Esc 取消"
+            }
+            AppSettings.shared.toggleProxyShortcut = next
+            self.onHotkeysChanged()
+        }
+
+        diagHotkeyRecorder = ShortcutRecorderView()
+        diagHotkeyRecorder.onRecordingStateChanged = { [weak self] recording in
+            if recording { self?.toggleHotkeyRecorder.stopRecording() }
+            self?.onHotkeyRecordingChanged(recording)
+        }
+        diagHotkeyRecorder.onShortcutChanged = { [weak self] next in
+            guard let self = self else { return }
+            if let next = next, next == AppSettings.shared.toggleProxyShortcut {
+                AppSettings.shared.toggleProxyShortcut = nil
+                self.toggleHotkeyRecorder.shortcut = nil
+                self.hotkeyHintLabel.stringValue = "与另一项重复，已自动清空原冲突快捷键"
+            } else {
+                self.hotkeyHintLabel.stringValue = "点击按钮后直接按下组合键，按 Esc 取消"
+            }
+            AppSettings.shared.openDiagnosticsShortcut = next
+            self.onHotkeysChanged()
+        }
+
+        hotkeyHintLabel = NSTextField(labelWithString: "点击按钮后直接按下组合键，按 Esc 取消")
+        hotkeyHintLabel.font = NSFont.systemFont(ofSize: 11.5)
+        hotkeyHintLabel.textColor = .secondaryLabelColor
+        hotkeyHintLabel.lineBreakMode = .byTruncatingTail
+        hotkeyHintLabel.translatesAutoresizingMaskIntoConstraints = false
+
+        resetHotkeysBtn = NSButton(title: "恢复默认", target: self, action: #selector(resetHotkeysClicked(_:)))
+        resetHotkeysBtn.bezelStyle = .rounded
+        resetHotkeysBtn.controlSize = .small
+        resetHotkeysBtn.translatesAutoresizingMaskIntoConstraints = false
+
+        let hotkeyFooter = NSView()
+        hotkeyFooter.translatesAutoresizingMaskIntoConstraints = false
+        hotkeyFooter.addSubview(hotkeyHintLabel)
+        hotkeyFooter.addSubview(resetHotkeysBtn)
+        NSLayoutConstraint.activate([
+            hotkeyFooter.heightAnchor.constraint(equalToConstant: 24),
+            hotkeyHintLabel.leadingAnchor.constraint(equalTo: hotkeyFooter.leadingAnchor),
+            hotkeyHintLabel.centerYAnchor.constraint(equalTo: hotkeyFooter.centerYAnchor),
+            hotkeyHintLabel.trailingAnchor.constraint(lessThanOrEqualTo: resetHotkeysBtn.leadingAnchor, constant: -8),
+            resetHotkeysBtn.trailingAnchor.constraint(equalTo: hotkeyFooter.trailingAnchor),
+            resetHotkeysBtn.centerYAnchor.constraint(equalTo: hotkeyFooter.centerYAnchor)
+        ])
+
+        let hotkeyCard = makeStyledCard(wrapping: makeStyledVerticalList([
+            makeStyledRow(title: "启用全局快捷键", control: hotkeysSwitch),
+            makeStyledDivider(),
+            makeStyledRow(title: "开关代理", control: toggleHotkeyRecorder),
+            makeStyledDivider(),
+            makeStyledRow(title: "打开连接与诊断", control: diagHotkeyRecorder),
+            makeStyledDivider(),
+            hotkeyFooter
+        ]))
+        let hotkeySecTitle = makeStyledSectionTitle("全局快捷键 · 无需辅助功能权限")
+        hotkeysPane = NSStackView(views: [hotkeySecTitle, hotkeyCard])
+        hotkeysPane.orientation = .vertical
+        hotkeysPane.alignment = .leading
+        hotkeysPane.spacing = 6
+        hotkeysPane.translatesAutoresizingMaskIntoConstraints = false
+        hotkeyCard.widthAnchor.constraint(equalTo: hotkeysPane.widthAnchor).isActive = true
+
+        // --- Tab 3: Native Kernel & About ---
         daemonStatusLabel = NSTextField(labelWithString: "")
         daemonStatusLabel.font = NSFont.systemFont(ofSize: 12.5, weight: .medium)
         daemonBtn = NSButton(title: "安装服务", target: self, action: #selector(installDaemonClicked(_:)))
@@ -357,7 +628,7 @@ final class SettingsWindowController: NSWindowController {
         rightCfg.alignment = .centerY
         rightCfg.spacing = 10
 
-        let kernelStack = makeStyledVerticalList([
+        let kernelCard = makeStyledCard(wrapping: makeStyledVerticalList([
             makeStyledRow(title: "原生内核服务", control: rightDaemon),
             makeStyledDivider(),
             makeStyledRow(title: "内核版本", control: rightVersion),
@@ -365,40 +636,68 @@ final class SettingsWindowController: NSWindowController {
             makeStyledRow(title: "应用版本", control: rightAppVersion),
             makeStyledDivider(),
             makeStyledRow(title: "代理配置", control: rightCfg)
-        ])
-        let kernelCard = makeStyledCard(wrapping: kernelStack)
+        ]))
+        let kernelSecTitle = makeStyledSectionTitle("内核与版本")
+        kernelPane = NSStackView(views: [kernelSecTitle, kernelCard])
+        kernelPane.orientation = .vertical
+        kernelPane.alignment = .leading
+        kernelPane.spacing = 6
+        kernelPane.translatesAutoresizingMaskIntoConstraints = false
+        kernelCard.widthAnchor.constraint(equalTo: kernelPane.widthAnchor).isActive = true
 
-        let sec1Title = makeStyledSectionTitle("外观与流量")
-        let sec2Title = makeStyledSectionTitle("通用")
-        let sec3Title = makeStyledSectionTitle("内核与配置")
-
-        let root = NSStackView(views: [sec1Title, appearCard, sec2Title, genCard, sec3Title, kernelCard])
-        root.orientation = .vertical
-        root.alignment = .leading
-        root.spacing = 10
-        root.setCustomSpacing(6, after: sec1Title)
-        root.setCustomSpacing(14, after: appearCard)
-        root.setCustomSpacing(6, after: sec2Title)
-        root.setCustomSpacing(14, after: genCard)
-        root.setCustomSpacing(6, after: sec3Title)
-        root.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(root)
+        rootStack = NSStackView(views: [tabSegment, appearPane, generalPane, hotkeysPane, kernelPane])
+        rootStack.orientation = .vertical
+        rootStack.alignment = .leading
+        rootStack.spacing = 14
+        rootStack.translatesAutoresizingMaskIntoConstraints = false
+        contentView.addSubview(rootStack)
 
         NSLayoutConstraint.activate([
-            root.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 18),
-            root.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 18),
-            root.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -18),
-            appearCard.widthAnchor.constraint(equalTo: root.widthAnchor),
-            genCard.widthAnchor.constraint(equalTo: root.widthAnchor),
-            kernelCard.widthAnchor.constraint(equalTo: root.widthAnchor)
+            rootStack.topAnchor.constraint(equalTo: contentView.topAnchor, constant: 16),
+            rootStack.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 18),
+            rootStack.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -18),
+            tabSegment.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            appearPane.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            generalPane.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            hotkeysPane.widthAnchor.constraint(equalTo: rootStack.widthAnchor),
+            kernelPane.widthAnchor.constraint(equalTo: rootStack.widthAnchor)
         ])
+    }
 
+    private func updateActiveTab(animate: Bool) {
+        stopAllShortcutRecording()
+        let seg = tabSegment.selectedSegment
+        appearPane.isHidden = (seg != 0)
+        generalPane.isHidden = (seg != 1)
+        hotkeysPane.isHidden = (seg != 2)
+        kernelPane.isHidden = (seg != 3)
+        resizeToFit(animate: animate)
+    }
+
+    private func resizeToFit(animate: Bool) {
+        guard let win = window, let contentView = win.contentView else { return }
         contentView.layoutSubtreeIfNeeded()
-        let fittingHeight = root.fittingSize.height + 36
-        if let win = window {
-            win.setContentSize(NSSize(width: 404, height: max(440, ceil(fittingHeight))))
-            win.center()
-        }
+        let targetContentHeight = max(230, ceil(rootStack.fittingSize.height + 34))
+        let targetFrameSize = win.frameRect(forContentRect: NSRect(x: 0, y: 0, width: 428, height: targetContentHeight)).size
+        var frame = win.frame
+        let dy = targetFrameSize.height - frame.size.height
+        frame.origin.y -= dy
+        frame.size = targetFrameSize
+        win.setFrame(frame, display: true, animate: animate)
+    }
+
+    @objc private func settingsTabChanged(_ sender: NSSegmentedControl) {
+        updateActiveTab(animate: true)
+    }
+
+    @objc private func resetHotkeysClicked(_ sender: NSButton) {
+        stopAllShortcutRecording()
+        AppSettings.shared.globalHotkeysEnabled = true
+        AppSettings.shared.toggleProxyShortcut = .defaultToggleProxy
+        AppSettings.shared.openDiagnosticsShortcut = .defaultOpenDiagnostics
+        hotkeyHintLabel.stringValue = "已恢复默认快捷键 ⌥⌘P / ⌥⌘D"
+        syncFromState()
+        onHotkeysChanged()
     }
 
     private func syncFromState() {
@@ -418,6 +717,10 @@ final class SettingsWindowController: NSWindowController {
         flushNetworkSwitch.state = s.flushOnNetworkChange ? .on : .off
         autoFailoverSwitch.state = s.autoFailover ? .on : .off
         hotkeysSwitch.state = s.globalHotkeysEnabled ? .on : .off
+        toggleHotkeyRecorder.shortcut = s.toggleProxyShortcut
+        diagHotkeyRecorder.shortcut = s.openDiagnosticsShortcut
+        toggleHotkeyRecorder.isEnabled = s.globalHotkeysEnabled
+        diagHotkeyRecorder.isEnabled = s.globalHotkeysEnabled
         if let idx = IPv6Mode.allCases.firstIndex(of: s.ipv6Mode) { ipv6ModePopup.selectItem(at: idx) }
         switch s.autoUpdateIntervalHours {
         case 12: autoUpdatePopup.selectItem(at: 1)
@@ -517,7 +820,10 @@ final class SettingsWindowController: NSWindowController {
     }
 
     @objc private func hotkeysSwitchChanged(_ sender: NSSwitch) {
-        AppSettings.shared.globalHotkeysEnabled = (sender.state == .on)
+        let enabled = (sender.state == .on)
+        AppSettings.shared.globalHotkeysEnabled = enabled
+        toggleHotkeyRecorder.isEnabled = enabled
+        diagHotkeyRecorder.isEnabled = enabled
         onHotkeysChanged()
     }
 
