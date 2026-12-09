@@ -45,11 +45,11 @@ Pure Swift / AppKit · Zero Electron · Native `LaunchDaemon` · Universal (`arm
 
 ## Features
 
-- **Effortless Menu Bar & Global Hotkeys**: Left-click to toggle TUN proxy, right-click for a compact menu; native global shortcuts (`⌥⌘P` toggle proxy, `⌥⌘D` diagnostics) requiring zero Accessibility permissions; hover tooltip summarizes active profile, node, speed, and remaining quota.
-- **Appearance & Zero-Jitter Speed Meter**: 4 SF Symbol icon themes, 5 traffic activity indicators, and 7 fixed-width menu bar speed styles with a 3-second live preview.
+- **Effortless Menu Bar & Customizable Hotkeys**: Left-click to toggle TUN proxy, right-click for a compact menu; customizable native global shortcuts (default `⌥⌘P` toggle proxy, `⌥⌘D` diagnostics, interactive key recorder) requiring zero Accessibility permissions; hover tooltip summarizes active profile, node, speed, and remaining quota.
+- **Appearance, Speed Meter & Compact Tabbed Settings**: 4 SF Symbol icon themes, 5 traffic activity indicators, and 7 fixed-width zero-jitter speed styles with a 3-second live preview, organized in a clean 4-tab macOS Settings window.
 - **In-Place Latency Test & Sticky Failover**: Test group delays in place without closing the menu, pick the fastest node in one click, and enable sticky failover (keeps the same exit IP while healthy; switches automatically only after consecutive probe failures).
 - **Unified Profile & Quota Cards**: Add remote subscriptions, local JSON files, or pasted JSON (pre-validated with `sing-box check`); view remaining traffic, expiry date, usage progress bar, and manual refresh in one card, with 12h/24h silent auto-updates.
-- **Custom Domain/App Routing, AI Landing Chain & IPv6**: Manage forced direct/proxy domain suffixes and macOS app processes (`process_name`, with one-click `.app` picker and AI dev presets); route AI traffic through a clean landing chain (`Transit → SOCKS5 / HTTP / Shadowsocks / VLESS`); switch between 4 IPv6 modes with live reload.
+- **Domain / App / CLI Routing, AI Landing Chain & IPv6**: Manage forced direct/proxy domain suffixes, desktop apps, and CLI binaries (matches both `process_name` and `.app` helper sub-processes while preserving localhost/LAN direct rules; includes `.app` / CLI / running-process picker & AI dev presets); route AI traffic through a clean landing chain (`Transit → SOCKS5 / HTTP / Shadowsocks / VLESS`); switch between 4 IPv6 modes with live reload.
 - **Live Connections, Domain Diagnostics & Exit Audit**: Search and close live connections, tail `sing-box.log`, copy terminal proxy commands, and run on-demand 5-step domain diagnostics or Exit IP & AI unlock checks (Claude / OpenAI / Gemini / GitHub)—plus in-app `sing-box` kernel and SFMBar update checks.
 
 ---
