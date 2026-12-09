@@ -2,6 +2,14 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.1] - 2026-12-09
+
+### Fixed & Improved
+- **Zero-Dependency Bundled `sing-box` Kernel**: Release archives now bundle an official Universal (`arm64` + `x86_64`) `sing-box` binary inside `SFMBar.app/Contents/Resources/sing-box`, allowing offline one-click daemon installation on brand-new Macs without Homebrew or an existing proxy.
+- **Fixed New-Machine Homebrew Installer Bug**: Fixed `sudo -u` missing `-H` / `HOME` in `Scripts/install_daemon.sh` that caused `/var/root` permission errors on fresh machines, and added direct official tarball download fallback.
+- **Standalone Kernel Upgrade**: In-app kernel upgrade now supports both Homebrew `sing-box` and standalone `/usr/local/libexec/sfmbar-sing-box` installations.
+- **Homebrew Cask Tap**: Published official tap `beansiayo/homebrew-tap` (`brew install --cask --no-quarantine beansiayo/tap/sfmbar`).
+
 ## [1.1.0] - 2026-12-09
 
 ### Added

@@ -1,5 +1,5 @@
 cask "sfmbar" do
-  version "1.1.0"
+  version "1.1.1"
   sha256 :no_check
 
   url "https://github.com/beansiayo/SFMBar/releases/download/v#{version}/SFMBar-#{version}-macos-universal.zip"
@@ -8,7 +8,6 @@ cask "sfmbar" do
   homepage "https://github.com/beansiayo/SFMBar"
 
   depends_on macos: ">= :ventura"
-  depends_on formula: "sing-box"
 
   app "SFMBar.app"
 
@@ -17,7 +16,7 @@ cask "sfmbar" do
       xattr -dr com.apple.quarantine /Applications/SFMBar.app
 
     Then right-click the SFMBar menu bar icon and choose "安装并开启原生内核…"
-    to authorize the native sing-box LaunchDaemon once.
+    (Universal sing-box kernel is bundled inside SFMBar.app — no extra install needed).
   EOS
 
   zap trash: [

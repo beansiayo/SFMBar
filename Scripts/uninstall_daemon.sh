@@ -16,6 +16,7 @@ SCUTIL_EOF
 launchctl bootout "system/$LABEL" >/dev/null 2>&1 || true
 rm -f "/Library/LaunchDaemons/$LABEL.plist" \
       "/usr/local/libexec/sfmbar-ctl" \
+      "/usr/local/libexec/sfmbar-sing-box" \
       "/etc/sudoers.d/sfmbar-singbox"
 
 echo "已卸载 SFMBar 原生 sing-box 服务"

@@ -59,20 +59,25 @@
 ### 环境要求
 
 - **macOS 13.0+**（Apple Silicon / Intel）
-- **Xcode Command Line Tools**（`xcode-select --install`）
-- **[Homebrew](https://brew.sh)**（安装服务时会自动检测并安装 `sing-box`）
+- Release 预编译包已内置 Universal `sing-box` 内核，**新机无需预先安装 Homebrew 或配置代理**即可离线启用内核。
 
 ### 1. 安装应用
 
-**方式一：直接下载预编译版本（推荐）**
+**方式一：Homebrew Cask（推荐，一行命令）**
 
-前往 [Releases](https://github.com/beansiayo/SFMBar/releases/latest) 下载 `SFMBar-*-macos-universal.zip`（支持 Apple Silicon 与 Intel），解压后将 `SFMBar.app` 拖入 `/Applications` 或 `~/Applications`。
+```bash
+brew install --cask --no-quarantine beansiayo/tap/sfmbar
+```
+
+**方式二：直接下载预编译包（免 Homebrew）**
+
+前往 [Releases](https://github.com/beansiayo/SFMBar/releases/latest) 下载 `SFMBar-*-macos-universal.zip`（支持 Apple Silicon 与 Intel，已内置 `sing-box` 内核），解压后将 `SFMBar.app` 拖入 `/Applications` 或 `~/Applications`。
 
 > 若首次打开提示「无法验证开发者」，执行以下任一操作放行：
 > - 在终端运行 `xattr -dr com.apple.quarantine /Applications/SFMBar.app`
 > - 或前往「系统设置 → 隐私与安全性」点击 **仍要打开**
 
-**方式二：从源码编译**
+**方式三：从源码编译**
 
 ```bash
 git clone https://github.com/beansiayo/SFMBar.git

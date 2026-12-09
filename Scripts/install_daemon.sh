@@ -6,15 +6,41 @@ if [[ "$(id -u)" -ne 0 ]]; then
   exit 1
 fi
 
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 TARGET_USER="${SUDO_USER:-$(stat -f '%Su' /dev/console)}"
 TARGET_HOME="$(dscl . -read "/Users/$TARGET_USER" NFSHomeDirectory | awk '{print $2}')"
 DATA_DIR="$TARGET_HOME/Library/Application Support/SFMBar"
+BUNDLED_SB="$SCRIPT_DIR/sing-box"
+MANAGED_SB="/usr/local/libexec/sfmbar-sing-box"
 
-if [[ -x "/opt/homebrew/bin/sing-box" ]]; then
-  SING_BOX_BIN="/opt/homebrew/bin/sing-box"
-elif [[ -x "/usr/local/bin/sing-box" ]]; then
-  SING_BOX_BIN="/usr/local/bin/sing-box"
-else
+mkdir -p "$DATA_DIR/configs" /usr/local/libexec /Library/LaunchDaemons /etc/sudoers.d
+chown -R "$TARGET_USER:staff" "$DATA_DIR"
+
+SING_BOX_BIN=""
+
+# 1. Prefer bundled sing-box inside SFMBar.app (100% offline, works on brand-new Macs without Homebrew)
+if [[ -f "$BUNDLED_SB" ]]; then
+  cp -f "$BUNDLED_SB" "$MANAGED_SB"
+  chown root:wheel "$MANAGED_SB"
+  chmod 755 "$MANAGED_SB"
+  /usr/bin/xattr -dr com.apple.quarantine "$MANAGED_SB" >/dev/null 2>&1 || true
+  if "$MANAGED_SB" version >/dev/null 2>&1; then
+    SING_BOX_BIN="$MANAGED_SB"
+  fi
+fi
+
+# 2. Reuse existing Homebrew or previously installed managed sing-box
+if [[ -z "$SING_BOX_BIN" ]]; then
+  for CAND in "/opt/homebrew/bin/sing-box" "/usr/local/bin/sing-box" "$MANAGED_SB"; do
+    if [[ -x "$CAND" ]] && "$CAND" version >/dev/null 2>&1; then
+      SING_BOX_BIN="$CAND"
+      break
+    fi
+  done
+fi
+
+# 3. Fallback: Homebrew install with proper user HOME (fixes /var/root permission error)
+if [[ -z "$SING_BOX_BIN" ]]; then
   BREW_BIN=""
   if [[ -x "/opt/homebrew/bin/brew" ]]; then
     BREW_BIN="/opt/homebrew/bin/brew"
@@ -22,23 +48,49 @@ else
     BREW_BIN="/usr/local/bin/brew"
   fi
   if [[ -n "$BREW_BIN" ]]; then
-    echo "正在通过 Homebrew 自动安装 sing-box..."
-    sudo -u "$TARGET_USER" "$BREW_BIN" install sing-box
-    if [[ -x "/opt/homebrew/bin/sing-box" ]]; then
-      SING_BOX_BIN="/opt/homebrew/bin/sing-box"
-    elif [[ -x "/usr/local/bin/sing-box" ]]; then
-      SING_BOX_BIN="/usr/local/bin/sing-box"
+    echo "正在通过 Homebrew 安装 sing-box..."
+    if sudo -H -u "$TARGET_USER" env HOME="$TARGET_HOME" PATH="/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin" "$BREW_BIN" install sing-box; then
+      for CAND in "/opt/homebrew/bin/sing-box" "/usr/local/bin/sing-box"; do
+        if [[ -x "$CAND" ]]; then
+          SING_BOX_BIN="$CAND"
+          break
+        fi
+      done
     fi
   fi
 fi
 
-if [[ -z "${SING_BOX_BIN:-}" ]]; then
-  echo "未找到 sing-box，请先安装 Homebrew 并执行 brew install sing-box" >&2
-  exit 1
+# 4. Fallback: Direct official GitHub Release tarball download (works even without Homebrew)
+if [[ -z "$SING_BOX_BIN" ]]; then
+  echo "正在直接下载官方 sing-box 二进制..."
+  ARCH="$(uname -m)"
+  SB_ARCH="amd64"
+  [[ "$ARCH" == "arm64" ]] && SB_ARCH="arm64"
+  TMP_DL="$(mktemp -d)"
+  trap 'rm -rf "$TMP_DL"' EXIT
+  SB_VER="$(/usr/bin/curl -fsSL --max-time 15 https://formulae.brew.sh/api/formula/sing-box.json 2>/dev/null | /usr/bin/python3 -c 'import sys,json; print(json.load(sys.stdin)["versions"]["stable"])' 2>/dev/null || true)"
+  if [[ -n "$SB_VER" ]]; then
+    DL_URL="https://github.com/SagerNet/sing-box/releases/download/v${SB_VER}/sing-box-${SB_VER}-darwin-${SB_ARCH}.tar.gz"
+    if /usr/bin/curl -fsSL --max-time 45 "$DL_URL" -o "$TMP_DL/sb.tar.gz"; then
+      /usr/bin/tar -xzf "$TMP_DL/sb.tar.gz" -C "$TMP_DL"
+      EXTRACTED="$(find "$TMP_DL" -name sing-box -type f | head -n 1 || true)"
+      if [[ -n "$EXTRACTED" ]]; then
+        cp -f "$EXTRACTED" "$MANAGED_SB"
+        chown root:wheel "$MANAGED_SB"
+        chmod 755 "$MANAGED_SB"
+        /usr/bin/xattr -dr com.apple.quarantine "$MANAGED_SB" >/dev/null 2>&1 || true
+        if "$MANAGED_SB" version >/dev/null 2>&1; then
+          SING_BOX_BIN="$MANAGED_SB"
+        fi
+      fi
+    fi
+  fi
 fi
 
-mkdir -p "$DATA_DIR/configs" /usr/local/libexec /Library/LaunchDaemons /etc/sudoers.d
-chown -R "$TARGET_USER:staff" "$DATA_DIR"
+if [[ -z "$SING_BOX_BIN" ]]; then
+  echo "未能自动获取 sing-box 内核。建议下载 GitHub Release 完整版（已内置内核），或手动执行 brew install sing-box 后重试。" >&2
+  exit 1
+fi
 
 CTL_PATH="/usr/local/libexec/sfmbar-ctl"
 PLIST_PATH="/Library/LaunchDaemons/io.sfmbar.singbox.plist"

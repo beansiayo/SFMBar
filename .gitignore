@@ -12,6 +12,7 @@ dist/
 *.zip
 *.dSYM/
 *.iconset/
+Resources/sing-box
 
 # Xcode & Swift
 .build/

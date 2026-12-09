@@ -59,11 +59,17 @@ Pure Swift / AppKit · Zero Electron · Native `LaunchDaemon` · Universal (`arm
 ### Requirements
 
 - **macOS 13.0+** (Apple Silicon & Intel)
-- **[Homebrew](https://brew.sh)** (`sing-box` is installed automatically during daemon setup)
+- Prebuilt Release packages bundle a Universal `sing-box` binary—**no Homebrew or pre-existing proxy required** on fresh Macs.
 
 ### 1. Install SFMBar
 
-**Option A: Download Prebuilt Universal Binary (Recommended)**
+**Option A: Homebrew Cask (Recommended)**
+
+```bash
+brew install --cask --no-quarantine beansiayo/tap/sfmbar
+```
+
+**Option B: Download Prebuilt Universal Binary (Zero Dependencies)**
 
 Download `SFMBar-*-macos-universal.zip` from [Releases](https://github.com/beansiayo/SFMBar/releases/latest), unzip, and drag `SFMBar.app` to `/Applications`.
 
@@ -72,7 +78,7 @@ Download `SFMBar-*-macos-universal.zip` from [Releases](https://github.com/beans
 > xattr -dr com.apple.quarantine /Applications/SFMBar.app
 > ```
 
-**Option B: Build from Source**
+**Option C: Build from Source**
 
 ```bash
 git clone https://github.com/beansiayo/SFMBar.git

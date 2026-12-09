@@ -49,8 +49,27 @@ final class SingBoxBackend {
     }
 
     var singBoxBinaryPath: String? {
-        for candidate in ["/opt/homebrew/bin/sing-box", "/usr/local/bin/sing-box"] {
-            if FileManager.default.isExecutableFile(atPath: candidate) {
+        let fm = FileManager.default
+        // 1. Inspect the exact binary configured in the installed LaunchDaemon plist
+        let plistPath = "/Library/LaunchDaemons/io.sfmbar.singbox.plist"
+        if let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
+           let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
+           let args = plist["ProgramArguments"] as? [String],
+           let first = args.first,
+           fm.isExecutableFile(atPath: first) {
+            return first
+        }
+        // 2. Fallback to managed standalone binary, Homebrew, or bundled binary
+        var candidates = [
+            "/usr/local/libexec/sfmbar-sing-box",
+            "/opt/homebrew/bin/sing-box",
+            "/usr/local/bin/sing-box"
+        ]
+        if let bundled = Bundle.main.path(forResource: "sing-box", ofType: nil) {
+            candidates.append(bundled)
+        }
+        for candidate in candidates {
+            if fm.isExecutableFile(atPath: candidate) {
                 return candidate
             }
         }
@@ -141,42 +160,120 @@ final class SingBoxBackend {
         completion: @escaping (_ ok: Bool, _ message: String, _ newVersion: String?) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
-            guard let brew = self.brewBinaryPath else {
-                DispatchQueue.main.async { completion(false, "未找到 Homebrew", self.currentKernelVersion()) }
+            let activeBin = self.singBoxBinaryPath ?? ""
+            let isHomebrewBin = activeBin.hasPrefix("/opt/homebrew/") || activeBin.hasPrefix("/usr/local/bin/")
+
+            if isHomebrewBin, let brew = self.brewBinaryPath {
+                let p = Process()
+                p.executableURL = URL(fileURLWithPath: brew)
+                p.arguments = ["upgrade", "sing-box"]
+                var env = ProcessInfo.processInfo.environment
+                env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
+                if preferProxy {
+                    let port = self.activeMixedProxyPort()
+                    let proxyURL = "http://\(self.proxyHost):\(port)"
+                    env["http_proxy"] = proxyURL
+                    env["https_proxy"] = proxyURL
+                    env["all_proxy"] = "socks5://\(self.proxyHost):\(port)"
+                }
+                p.environment = env
+
+                let outPipe = Pipe()
+                let errPipe = Pipe()
+                p.standardOutput = outPipe
+                p.standardError = errPipe
+
+                do {
+                    try p.run()
+                    p.waitUntilExit()
+                    let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+                    let newVer = self.currentKernelVersion()
+                    if p.terminationStatus == 0 {
+                        DispatchQueue.main.async { completion(true, "已更新至 v\(newVer ?? "")", newVer) }
+                    } else {
+                        let line = errStr.split(separator: "\n").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "更新失败"
+                        DispatchQueue.main.async { completion(false, line, newVer) }
+                    }
+                } catch {
+                    DispatchQueue.main.async { completion(false, error.localizedDescription, self.currentKernelVersion()) }
+                }
                 return
             }
 
-            let p = Process()
-            p.executableURL = URL(fileURLWithPath: brew)
-            p.arguments = ["upgrade", "sing-box"]
-            var env = ProcessInfo.processInfo.environment
-            env["PATH"] = "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin"
-            if preferProxy {
-                let proxyURL = "http://\(self.proxyHost):\(self.proxyPort)"
-                env["http_proxy"] = proxyURL
-                env["https_proxy"] = proxyURL
-                env["all_proxy"] = "socks5://\(self.proxyHost):\(self.proxyPort)"
+            // Standalone managed binary (/usr/local/libexec/sfmbar-sing-box): direct official GitHub Release upgrade
+            guard let verURL = URL(string: "https://formulae.brew.sh/api/formula/sing-box.json") else {
+                DispatchQueue.main.async { completion(false, "地址无效", self.currentKernelVersion()) }
+                return
             }
-            p.environment = env
-
-            let outPipe = Pipe()
-            let errPipe = Pipe()
-            p.standardOutput = outPipe
-            p.standardError = errPipe
-
-            do {
-                try p.run()
-                p.waitUntilExit()
-                let errStr = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-                let newVer = self.currentKernelVersion()
-                if p.terminationStatus == 0 {
-                    DispatchQueue.main.async { completion(true, "已更新至 v\(newVer ?? "")", newVer) }
-                } else {
-                    let line = errStr.split(separator: "\n").last.map { String($0).trimmingCharacters(in: .whitespacesAndNewlines) } ?? "更新失败"
-                    DispatchQueue.main.async { completion(false, line, newVer) }
+            let modes = preferProxy ? [true, false] : [false, true]
+            var latestVer: String?
+            for useProxy in modes {
+                let res = self.performSubscriptionRequestSync(url: verURL, method: "GET", useProxy: useProxy)
+                if let http = res.response, http.statusCode == 200,
+                   let data = res.data,
+                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                   let versions = obj["versions"] as? [String: Any],
+                   let stable = versions["stable"] as? String, !stable.isEmpty {
+                    latestVer = stable
+                    break
                 }
-            } catch {
-                DispatchQueue.main.async { completion(false, error.localizedDescription, self.currentKernelVersion()) }
+            }
+            guard let ver = latestVer else {
+                DispatchQueue.main.async { completion(false, "获取最新版本失败", self.currentKernelVersion()) }
+                return
+            }
+
+            #if arch(arm64)
+            let arch = "arm64"
+            #else
+            let arch = "amd64"
+            #endif
+            let dlStr = "https://github.com/SagerNet/sing-box/releases/download/v\(ver)/sing-box-\(ver)-darwin-\(arch).tar.gz"
+            let tmpDir = NSTemporaryDirectory() + "sfmbar-sb-upg-\(UUID().uuidString)"
+            try? FileManager.default.createDirectory(atPath: tmpDir, withIntermediateDirectories: true)
+            defer { try? FileManager.default.removeItem(atPath: tmpDir) }
+            let tarPath = tmpDir + "/sb.tar.gz"
+
+            var downloaded = false
+            for useProxy in modes {
+                var curlArgs = ["-fsSL", "--max-time", "45"]
+                if useProxy {
+                    curlArgs.append(contentsOf: ["-x", "http://\(self.proxyHost):\(self.activeMixedProxyPort())"])
+                }
+                curlArgs.append(contentsOf: [dlStr, "-o", tarPath])
+                if self.runProcess("/usr/bin/curl", args: curlArgs).status == 0 {
+                    downloaded = true
+                    break
+                }
+            }
+            guard downloaded else {
+                DispatchQueue.main.async { completion(false, "下载 sing-box v\(ver) 失败", self.currentKernelVersion()) }
+                return
+            }
+
+            let tarRes = self.runProcess("/usr/bin/tar", args: ["-xzf", tarPath, "-C", tmpDir])
+            guard tarRes.status == 0 else {
+                DispatchQueue.main.async { completion(false, "解压内核包失败", self.currentKernelVersion()) }
+                return
+            }
+            let extracted = tmpDir + "/sing-box-\(ver)-darwin-\(arch)/sing-box"
+            guard FileManager.default.fileExists(atPath: extracted),
+                  self.runProcess(extracted, args: ["version"]).status == 0 else {
+                DispatchQueue.main.async { completion(false, "内核文件校验失败", self.currentKernelVersion()) }
+                return
+            }
+
+            let escSrc = extracted.replacingOccurrences(of: "\"", with: "\\\"")
+            let shellCmd = "cp -f \\\"\(escSrc)\\\" /usr/local/libexec/sfmbar-sing-box && chown root:wheel /usr/local/libexec/sfmbar-sing-box && chmod 755 /usr/local/libexec/sfmbar-sing-box && /usr/bin/xattr -dr com.apple.quarantine /usr/local/libexec/sfmbar-sing-box 2>/dev/null || true"
+            let appleScript = "do shell script \"\(shellCmd)\" with administrator privileges"
+            let instRes = self.runProcess("/usr/bin/osascript", args: ["-e", appleScript])
+            let newVer = self.currentKernelVersion()
+            DispatchQueue.main.async {
+                if instRes.status == 0 {
+                    completion(true, "已更新至 v\(newVer ?? ver)", newVer)
+                } else {
+                    completion(false, "授权取消或替换失败", newVer)
+                }
             }
         }
     }

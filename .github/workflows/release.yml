@@ -23,16 +23,39 @@ jobs:
           echo "RELEASE_TAG=$TAG" >> "$GITHUB_ENV"
           echo "RELEASE_VERSION=$VERSION" >> "$GITHUB_ENV"
 
+      - name: Bundle official Universal sing-box kernel
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SB_TAG="$(gh api repos/SagerNet/sing-box/releases/latest --jq .tag_name)"
+          SB_VER="${SB_TAG#v}"
+          echo "Bundling sing-box ${SB_TAG} (arm64 + amd64 Universal)..."
+          TMP_SB="$(mktemp -d)"
+          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/sing-box-${SB_VER}-darwin-arm64.tar.gz" -o "$TMP_SB/arm64.tar.gz"
+          curl -fsSL "https://github.com/SagerNet/sing-box/releases/download/${SB_TAG}/sing-box-${SB_VER}-darwin-amd64.tar.gz" -o "$TMP_SB/amd64.tar.gz"
+          tar -xzf "$TMP_SB/arm64.tar.gz" -C "$TMP_SB"
+          tar -xzf "$TMP_SB/amd64.tar.gz" -C "$TMP_SB"
+          lipo -create \
+            "$TMP_SB/sing-box-${SB_VER}-darwin-arm64/sing-box" \
+            "$TMP_SB/sing-box-${SB_VER}-darwin-amd64/sing-box" \
+            -output Resources/sing-box
+          chmod +x Resources/sing-box
+          lipo -info Resources/sing-box
+          echo "SING_BOX_VERSION=${SB_VER}" >> "$GITHUB_ENV"
+
       - name: Build Universal release archive
         env:
           SIGN_IDENTITY: ""
         run: make dist
 
-      - name: Verify Universal binary and signature
+      - name: Verify Universal binaries and signature
         run: |
           lipo -info build/SFMBar.app/Contents/MacOS/SFMBar
           lipo -info build/SFMBar.app/Contents/MacOS/SFMBar | grep -q "arm64"
           lipo -info build/SFMBar.app/Contents/MacOS/SFMBar | grep -q "x86_64"
+          test -x build/SFMBar.app/Contents/Resources/sing-box
+          lipo -info build/SFMBar.app/Contents/Resources/sing-box | grep -q "arm64"
+          lipo -info build/SFMBar.app/Contents/Resources/sing-box | grep -q "x86_64"
           codesign --verify --deep --strict build/SFMBar.app
 
       - name: Publish GitHub Release
@@ -54,9 +77,16 @@ jobs:
             homepage "https://github.com/${GITHUB_REPOSITORY}"
 
             depends_on macos: ">= :ventura"
-            depends_on formula: "sing-box"
 
             app "SFMBar.app"
+
+            caveats <<~EOS
+              SFMBar is not notarized by Apple. If macOS blocks the first launch, run:
+                xattr -dr com.apple.quarantine /Applications/SFMBar.app
+
+              Then right-click the SFMBar menu bar icon and choose "安装并开启原生内核…"
+              (sing-box kernel is bundled inside SFMBar.app — no Homebrew formula needed).
+            EOS
 
             zap trash: [
               "~/Library/Application Support/SFMBar",
@@ -68,15 +98,22 @@ jobs:
           cat > /tmp/release_notes.md <<EOF
           ## SFMBar ${RELEASE_TAG}
 
-          Universal binary for **macOS 13+** (Apple Silicon & Intel).
+          Universal binary for **macOS 13+** (Apple Silicon & Intel) with **bundled Universal \`sing-box v${SING_BOX_VERSION}\`** — works offline on brand-new Macs without installing Homebrew first!
 
-          ### 安装说明 / Installation
-          1. 下载 \`SFMBar-${RELEASE_VERSION}-macos-universal.zip\`，解压后将 \`SFMBar.app\` 拖入 \`/Applications\`（或 \`~/Applications\`）；
-          2. 本应用暂未做 Apple 开发者公证，如首次打开提示「无法验证开发者」，在终端执行以下命令即可放行：
+          ### 安装方式 / Installation
+
+          **Homebrew Cask（推荐）**
+          \`\`\`bash
+          brew install --cask --no-quarantine beansiayo/tap/sfmbar
+          \`\`\`
+
+          **手动下载**
+          1. 下载 \`SFMBar-${RELEASE_VERSION}-macos-universal.zip\`，解压后将 \`SFMBar.app\` 拖入 \`/Applications\`；
+          2. 本应用暂未做 Apple 开发者公证，如首次打开提示「无法验证开发者」，执行：
              \`\`\`bash
              xattr -dr com.apple.quarantine /Applications/SFMBar.app
              \`\`\`
-          3. 启动后右键菜单栏图标 → 点击 **「安装并开启原生内核…」** 完成一次性授权，然后导入配置即可使用。
+          3. 启动后右键菜单栏图标 → 点击 **「安装并开启原生内核…」** 完成一次性授权（已内置内核，无需联网下载），然后导入配置即可使用。
 
           ### SHA-256
           \`\`\`text

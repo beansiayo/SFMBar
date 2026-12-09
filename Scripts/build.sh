@@ -35,6 +35,12 @@ cp "$ROOT_DIR/Scripts/install_daemon.sh" "$APP_PATH/Contents/Resources/install_d
 cp "$ROOT_DIR/Scripts/uninstall_daemon.sh" "$APP_PATH/Contents/Resources/uninstall_daemon.sh"
 chmod +x "$APP_PATH/Contents/Resources/install_daemon.sh" "$APP_PATH/Contents/Resources/uninstall_daemon.sh"
 
+BUNDLE_SB="${SING_BOX_BUNDLE_PATH:-$ROOT_DIR/Resources/sing-box}"
+if [[ -f "$BUNDLE_SB" ]]; then
+  cp -f "$BUNDLE_SB" "$APP_PATH/Contents/Resources/sing-box"
+  chmod +x "$APP_PATH/Contents/Resources/sing-box"
+fi
+
 if [[ "$LAUNCH" == "true" ]]; then
   pkill -x SFMBar 2>/dev/null || true
   sleep 0.3
