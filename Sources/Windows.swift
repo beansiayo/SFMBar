@@ -1209,33 +1209,54 @@ final class ConfigManagerWindowController: NSWindowController {
         proxyScroll.documentView = proxyTextView
 
         let rSec3 = makeStyledSectionTitle("按应用与 CLI 进程分流 · 逗号分隔进程名")
+        func makeFluidAppRow(title: String, field: NSTextField, button: NSButton) -> NSView {
+            let row = NSView()
+            row.translatesAutoresizingMaskIntoConstraints = false
+            let lbl = NSTextField(labelWithString: title)
+            lbl.font = NSFont.systemFont(ofSize: 13)
+            lbl.textColor = .labelColor
+            lbl.translatesAutoresizingMaskIntoConstraints = false
+            field.translatesAutoresizingMaskIntoConstraints = false
+            button.translatesAutoresizingMaskIntoConstraints = false
+            lbl.setContentHuggingPriority(.required, for: .horizontal)
+            button.setContentHuggingPriority(.required, for: .horizontal)
+            field.setContentHuggingPriority(.defaultLow, for: .horizontal)
+            field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+            row.addSubview(lbl)
+            row.addSubview(field)
+            row.addSubview(button)
+            NSLayoutConstraint.activate([
+                row.heightAnchor.constraint(greaterThanOrEqualToConstant: 26),
+                lbl.leadingAnchor.constraint(equalTo: row.leadingAnchor),
+                lbl.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                field.leadingAnchor.constraint(equalTo: lbl.trailingAnchor, constant: 10),
+                field.centerYAnchor.constraint(equalTo: row.centerYAnchor),
+                field.trailingAnchor.constraint(equalTo: button.leadingAnchor, constant: -6),
+                button.trailingAnchor.constraint(equalTo: row.trailingAnchor),
+                button.centerYAnchor.constraint(equalTo: row.centerYAnchor)
+            ])
+            return row
+        }
+
         directAppsField = NSTextField(string: "")
         directAppsField.placeholderString = "例如 WeChat, TencentMeeting, Feishu"
         directAppsField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         directAppsField.usesSingleLineMode = true
         directAppsField.cell?.isScrollable = true
-        directAppsField.widthAnchor.constraint(equalToConstant: 248).isActive = true
         let pickDirectAppBtn = NSButton(title: "选择…", target: self, action: #selector(pickDirectAppClicked(_:)))
         pickDirectAppBtn.bezelStyle = .rounded
         pickDirectAppBtn.controlSize = .small
-        let directAppCtrl = NSStackView(views: [directAppsField, pickDirectAppBtn])
-        directAppCtrl.orientation = .horizontal
-        directAppCtrl.alignment = .centerY
-        directAppCtrl.spacing = 6
+        let directAppRow = makeFluidAppRow(title: "强制直连应用", field: directAppsField, button: pickDirectAppBtn)
 
         proxyAppsField = NSTextField(string: "")
         proxyAppsField.placeholderString = "例如 Claude, Antigravity, claude, codex, agy"
         proxyAppsField.font = NSFont.monospacedSystemFont(ofSize: 12, weight: .regular)
         proxyAppsField.usesSingleLineMode = true
         proxyAppsField.cell?.isScrollable = true
-        proxyAppsField.widthAnchor.constraint(equalToConstant: 248).isActive = true
         let pickProxyAppBtn = NSButton(title: "选择…", target: self, action: #selector(pickProxyAppClicked(_:)))
         pickProxyAppBtn.bezelStyle = .rounded
         pickProxyAppBtn.controlSize = .small
-        let proxyAppCtrl = NSStackView(views: [proxyAppsField, pickProxyAppBtn])
-        proxyAppCtrl.orientation = .horizontal
-        proxyAppCtrl.alignment = .centerY
-        proxyAppCtrl.spacing = 6
+        let proxyAppRow = makeFluidAppRow(title: "强制代理应用", field: proxyAppsField, button: pickProxyAppBtn)
 
         rulesSpinner = NSProgressIndicator()
         rulesSpinner.style = .spinning
@@ -1283,8 +1304,8 @@ final class ConfigManagerWindowController: NSWindowController {
             proxyScroll,
             makeStyledDivider(),
             rSec3,
-            makeStyledRow(title: "强制直连应用", control: directAppCtrl),
-            makeStyledRow(title: "强制代理应用", control: proxyAppCtrl),
+            directAppRow,
+            proxyAppRow,
             makeStyledDivider(),
             rulesFooter
         ]))
