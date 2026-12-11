@@ -1344,37 +1344,89 @@ final class SingBoxBackend {
         (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "1.1.0"
     }
 
+    private static func extractReleaseTag(from text: String) -> String? {
+        guard let range = text.range(of: "/releases/tag/") else { return nil }
+        let rest = text[range.upperBound...]
+        let raw = rest.prefix { $0 != "\"" && $0 != "<" && !$0.isWhitespace }
+        let tag = raw.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+        guard !tag.isEmpty, tag.first?.isNumber == true else { return nil }
+        return tag
+    }
+
     func checkAppUpdate(
         preferProxy: Bool,
         completion: @escaping (_ current: String, _ latest: String?, _ hasUpdate: Bool, _ releaseURL: URL?, _ error: String?) -> Void
     ) {
         DispatchQueue.global(qos: .userInitiated).async {
             let current = self.currentAppVersion()
-            guard let apiURL = URL(string: "https://api.github.com/repos/beansiayo/SFMBar/releases/latest") else {
-                DispatchQueue.main.async { completion(current, nil, false, nil, "地址无效") }
-                return
-            }
-
             let modes = preferProxy ? [true, false] : [false, true]
             var latestTag: String?
             var htmlURL: URL?
+            var lastStatus = 0
 
-            for useProxy in modes {
-                let res = self.performSubscriptionRequestSync(url: apiURL, method: "GET", useProxy: useProxy)
-                if let http = res.response, http.statusCode == 200,
-                   let data = res.data,
-                   let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                   let tag = obj["tag_name"] as? String, !tag.isEmpty {
-                    latestTag = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
-                    if let urlStr = obj["html_url"] as? String {
-                        htmlURL = URL(string: urlStr)
+            // 1) GitHub REST API (fast, but unauthenticated requests are
+            // rate-limited per exit IP; shared VPN exits often return 403).
+            if let apiURL = URL(string: "https://api.github.com/repos/beansiayo/SFMBar/releases/latest") {
+                for useProxy in modes {
+                    let res = self.performSubscriptionRequestSync(url: apiURL, method: "GET", useProxy: useProxy)
+                    if let http = res.response {
+                        lastStatus = http.statusCode
+                        if http.statusCode == 200,
+                           let data = res.data,
+                           let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                           let tag = obj["tag_name"] as? String, !tag.isEmpty {
+                            latestTag = tag.trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                            if let urlStr = obj["html_url"] as? String {
+                                htmlURL = URL(string: urlStr)
+                            }
+                            break
+                        }
                     }
-                    break
+                }
+            }
+
+            // 2) Releases Atom feed — not subject to the REST API rate limit.
+            if latestTag == nil,
+               let atomURL = URL(string: "https://github.com/beansiayo/SFMBar/releases.atom") {
+                for useProxy in modes {
+                    let res = self.performSubscriptionRequestSync(url: atomURL, method: "GET", useProxy: useProxy)
+                    if let http = res.response {
+                        lastStatus = http.statusCode
+                        if http.statusCode == 200,
+                           let data = res.data,
+                           let text = String(data: data, encoding: .utf8),
+                           let tag = Self.extractReleaseTag(from: text) {
+                            latestTag = tag
+                            htmlURL = URL(string: "https://github.com/beansiayo/SFMBar/releases/tag/\(tag)")
+                            break
+                        }
+                    }
+                }
+            }
+
+            // 3) Last resort: follow the releases/latest redirect to read the tag.
+            if latestTag == nil,
+               let latestURL = URL(string: "https://github.com/beansiayo/SFMBar/releases/latest") {
+                for useProxy in modes {
+                    let res = self.performSubscriptionRequestSync(url: latestURL, method: "GET", useProxy: useProxy)
+                    if let http = res.response, http.statusCode == 200, let finalURL = http.url {
+                        lastStatus = http.statusCode
+                        let parts = finalURL.pathComponents
+                        if let idx = parts.firstIndex(of: "tag"), parts.indices.contains(idx + 1) {
+                            let tag = parts[idx + 1].trimmingCharacters(in: CharacterSet(charactersIn: "vV "))
+                            if !tag.isEmpty, tag.first?.isNumber == true {
+                                latestTag = tag
+                                htmlURL = finalURL
+                                break
+                            }
+                        }
+                    }
                 }
             }
 
             guard let latest = latestTag else {
-                DispatchQueue.main.async { completion(current, nil, false, nil, "检查失败") }
+                let message = lastStatus == 403 ? "GitHub 限流，稍后重试" : "检查失败"
+                DispatchQueue.main.async { completion(current, nil, false, nil, message) }
                 return
             }
             let hasUpdate = Self.compareSemVer(current, latest) < 0

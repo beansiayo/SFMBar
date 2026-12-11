@@ -829,6 +829,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             if let err = err {
                 self.appVersionLabel.stringValue = err
                 self.appVersionLabel.textColor = .systemRed
+                self.availableAppReleaseURL = URL(string: "https://github.com/beansiayo/SFMBar/releases/latest")
+                self.appUpdateBtn.title = "前往 Releases"
                 return
             }
             if hasUpdate, let latest = latest {

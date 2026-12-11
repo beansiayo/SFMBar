@@ -2,6 +2,11 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.4] - 2026-12-11
+
+### Fixed
+- **App Update Check Behind Rate-Limited VPN Exits (`应用更新检查失败`)**: The in-app update checker now falls back to the GitHub Releases Atom feed and the `releases/latest` redirect when the unauthenticated REST API returns HTTP 403 — shared VPN exit IPs are frequently rate-limited, which previously surfaced as a generic “检查失败”. If every fallback fails, the button becomes **“前往 Releases”** so the download page is always reachable, and a 403 now reports **“GitHub 限流，稍后重试”** instead of the generic error.
+
 ## [1.1.3] - 2026-12-11
 
 ### Added
