@@ -1193,7 +1193,7 @@ final class ConfigManagerWindowController: NSWindowController {
         directTextView.autoresizingMask = [.width]
         directScroll.documentView = directTextView
 
-        let rSec2 = makeStyledSectionTitle("强制代理域名 · 每行一个域名后缀")
+        let rSec2 = makeStyledSectionTitle("强制代理域名 · AI 域名自动走 AI 分组")
         let proxyScroll = NSScrollView()
         proxyScroll.hasVerticalScroller = true
         proxyScroll.borderType = .bezelBorder
@@ -1208,7 +1208,7 @@ final class ConfigManagerWindowController: NSWindowController {
         proxyTextView.autoresizingMask = [.width]
         proxyScroll.documentView = proxyTextView
 
-        let rSec3 = makeStyledSectionTitle("按应用与 CLI 进程分流 · 逗号分隔进程名")
+        let rSec3 = makeStyledSectionTitle("按应用与 CLI 进程分流 · AI 应用自动走 AI 分组")
         func makeFluidAppRow(title: String, field: NSTextField, button: NSButton) -> NSView {
             let row = NSView()
             row.translatesAutoresizingMaskIntoConstraints = false
@@ -1634,7 +1634,7 @@ final class ConfigManagerWindowController: NSWindowController {
 
     @objc private func applyAIDevPresetClicked(_ sender: NSButton) {
         let presetDirect = ["deepseek.com", "moonshot.cn", "bigmodel.cn", "volcengine.com", "feishu.cn"]
-        let presetProxy = ["anthropic.com", "claude.ai", "openai.com", "chatgpt.com", "github.com", "huggingface.co"]
+        let presetProxy = ["github.com", "huggingface.co"]
         let presetDirectApps = ["WeChat", "TencentMeeting", "Feishu", "DingTalk"]
         let presetProxyApps = ["Claude", "ChatGPT", "Cursor", "Antigravity", "Codex", "claude", "codex", "agy", "gemini"]
         let mergedDirect = parseDomains(directTextView.string + "\n" + presetDirect.joined(separator: "\n"))
@@ -1645,7 +1645,7 @@ final class ConfigManagerWindowController: NSWindowController {
         proxyTextView.string = mergedProxy.joined(separator: "\n")
         directAppsField.stringValue = mergedDirectApps.joined(separator: ", ")
         proxyAppsField.stringValue = mergedProxyApps.joined(separator: ", ")
-        rulesStatusLabel.stringValue = "已填入 AI 应用与 CLI 研发预设，点击「保存并生效」应用"
+        rulesStatusLabel.stringValue = "已填入 AI 研发预设 · AI 应用自动走 AI 分组，点击保存生效"
         rulesStatusLabel.textColor = .secondaryLabelColor
     }
 

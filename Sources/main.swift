@@ -117,6 +117,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var cachedIcons: [IconCacheKey: NSImage] = [:]
     private var refreshingUsageURLs: Set<String> = []
     private var isToggling = false
+    private var pendingToggleTarget: Bool?
+    private var stateGeneration = 0
     private var isScreenAsleep = false
     private var userExpectedConnected = false
     private var timer: Timer?
@@ -185,6 +187,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         startPollingTimers()
 
         // Initial status check + optional auto-start proxy on launch
+        let launchGeneration = stateGeneration
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
             var initState = self.fetchStateSync(includeProxies: true)
@@ -196,6 +199,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 }
             }
             DispatchQueue.main.async {
+                guard !self.isToggling, launchGeneration == self.stateGeneration else { return }
                 self.state = initState
                 self.userExpectedConnected = initState.isConnected
                 if !self.isDemoRunning {
@@ -495,7 +499,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func showContextMenu() {
         state = fetchStateSync(includeProxies: true)
-        if !isDemoRunning {
+        if !isDemoRunning && !isToggling {
             updateConnectionIcon(connected: state.isConnected)
         }
         refreshActiveProfileCache()
@@ -798,7 +802,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func toggleProxy() {
-        guard !isToggling else { return }
+        if isToggling {
+            // A quick off→on tap while the previous toggle is still finishing
+            // should not be silently dropped.
+            pendingToggleTarget = !userExpectedConnected
+            return
+        }
 
         if !backend.isDaemonInstalled {
             triggerDaemonInstall()
@@ -806,6 +815,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         isToggling = true
+        stateGeneration &+= 1
         let currentlyConnected = state.isConnected
         let targetConnected = !currentlyConnected
         userExpectedConnected = targetConnected
@@ -813,10 +823,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             guard let self = self else { return }
+            var startOutput = ""
             if targetConnected {
                 _ = self.backend.syncActiveConfigFromSelected()
-                _ = self.backend.ctl("start")
-                self.waitForAPIReady(expectConnected: true)
+                let startRes = self.backend.ctl("start")
+                startOutput = startRes.output
+                if startRes.ok {
+                    self.waitForAPIReady(expectConnected: true)
+                }
             } else {
                 _ = self.backend.ctl("stop")
                 self.waitForAPIReady(expectConnected: false)
@@ -824,7 +838,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let newState = self.fetchStateSync(includeProxies: true)
             if targetConnected && !newState.isConnected {
                 _ = self.backend.ctl("stop")
-                let reason = self.readLastKernelLogLine() ?? "请打开「连接与日志 → 内核日志」查看原因"
+                let reason = startOutput.isEmpty
+                    ? (self.readLastKernelLogLine() ?? "请打开「连接与日志 → 内核日志」查看原因")
+                    : startOutput
                 self.postSystemNotification(title: "SFMBar · 代理启动失败", body: reason)
             }
             DispatchQueue.main.async { [weak self] in
@@ -832,7 +848,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 self.state = newState
                 self.userExpectedConnected = newState.isConnected
                 self.isToggling = false
-                self.updateConnectionIcon(connected: newState.isConnected)
+                self.stateGeneration &+= 1
+
+                let pending = self.pendingToggleTarget
+                self.pendingToggleTarget = nil
+                if let pending = pending, pending != newState.isConnected {
+                    // Run the follow-up toggle right away; it owns the icon update,
+                    // so the icon never flashes through the intermediate state.
+                    self.toggleProxy()
+                } else {
+                    self.updateConnectionIcon(connected: newState.isConnected)
+                }
                 self.updateToolTipIfNeeded(up: self.lastUpRate, down: self.lastDownRate)
                 if targetConnected && newState.isConnected {
                     DispatchQueue.main.asyncAfter(deadline: .now() + 8.0) { [weak self] in
@@ -933,11 +959,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func refreshLightweightStatusAsync() {
         if isToggling || isScreenAsleep { return }
+        let generation = stateGeneration
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
             let light = self.fetchStateSync(includeProxies: false)
             DispatchQueue.main.async { [weak self] in
-                guard let self = self, !self.isToggling else { return }
+                guard let self = self, !self.isToggling,
+                      generation == self.stateGeneration else { return }
                 let wasConnected = self.state.isConnected
                 self.state.ncStatus = light.ncStatus
                 if light.isConnected {
@@ -969,11 +997,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func refreshStateAsync() {
         if isToggling { return }
+        let generation = stateGeneration
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
             let newState = self.fetchStateSync(includeProxies: true)
             DispatchQueue.main.async {
-                if !self.isToggling {
+                if !self.isToggling, generation == self.stateGeneration {
                     self.state = newState
                     if !self.isDemoRunning {
                         self.updateConnectionIcon(connected: newState.isConnected)
@@ -1183,7 +1212,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         guard state.isConnected, !isToggling, !isPollingTraffic else {
-            if !state.isConnected {
+            // Do not reset the icon while a toggle is in flight: state.isConnected
+            // is still the *old* value then, which made the icon flip off again
+            // right after the optimistic on/off update.
+            if !state.isConnected && !isToggling {
                 prevProxyConnBytes = nil
                 lastUpRate = 0
                 lastDownRate = 0
@@ -1783,8 +1815,99 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return result
     }
 
-    private func makeGroupMenuItem(_ grp: ProxyGroupInfo) -> NSMenuItem {
+    private func shortHeaderNodeLabel(_ raw: String, ultraShort: Bool = false) -> String {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return "" }
+        if trimmed == "DIRECT" { return "直连" }
+        if trimmed == "REJECT" { return "拦截" }
+        if trimmed == SingBoxBackend.aiLandingTag { return "链式落地" }
+
+        let seps = CharacterSet(charactersIn: "|｜")
+        var s = trimmed.components(separatedBy: seps).first?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? trimmed
+        if s.isEmpty { s = trimmed }
+
+        // Strip trailing billing multiplier like "-0.1倍", " 0.5x", "[2x]"
+        if let multRe = try? NSRegularExpression(pattern: #"(?i)[\s\-_\[\(【]*\d+(?:\.\d+)?\s*(?:倍|x)[\]\)】]*$"#) {
+            let range = NSRange(s.startIndex..., in: s)
+            let stripped = multRe.stringByReplacingMatches(in: s, range: range, withTemplate: "")
+                .trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(CharacterSet(charactersIn: "-_")))
+            if !stripped.isEmpty { s = stripped }
+        }
+
+        if ultraShort {
+            // Compress flag + region + city/tag + number (e.g. "🇺🇸美国圣何塞06" -> "🇺🇸美国06")
+            if let re = try? NSRegularExpression(pattern: #"^([\p{Regional_Indicator}]{2})\s*(新加坡|[\p{Han}]{2})[^\d]*(\d+)?$"#) {
+                let range = NSRange(s.startIndex..., in: s)
+                if let m = re.firstMatch(in: s, range: range),
+                   let rFlag = Range(m.range(at: 1), in: s),
+                   let rRegion = Range(m.range(at: 2), in: s) {
+                    let num = Range(m.range(at: 3), in: s).map { String(s[$0]) } ?? ""
+                    return "\(s[rFlag])\(s[rRegion])\(num)"
+                }
+            }
+        }
+        return s
+    }
+
+    /// Ultra-compact right-side badge for group rows: "🇺🇸 06" / "跟随" / "直连" — keeps original menu width & style.
+    private func groupBadgeText(now: String) -> String {
+        guard !now.isEmpty else { return "" }
+        if now == "DIRECT" { return "直连" }
+        if now == "REJECT" { return "拦截" }
+        if now == SingBoxBackend.aiLandingTag { return "落地" }
+        if (state.proxiesRaw[now]?["type"] as? String) == "Selector" { return "跟随" }
+        let leaf = resolveLeaf(now)
+        let label = shortHeaderNodeLabel(leaf.isEmpty ? now : leaf, ultraShort: true)
+        if let re = try? NSRegularExpression(pattern: #"^([\p{Regional_Indicator}]{2})\D*?(\d+)?$"#),
+           let m = re.firstMatch(in: label, range: NSRange(label.startIndex..., in: label)),
+           let rFlag = Range(m.range(at: 1), in: label) {
+            if let rNum = Range(m.range(at: 2), in: label) {
+                return "\(label[rFlag]) \(label[rNum])"
+            }
+            return String(label[rFlag])
+        }
+        return truncateToWidth(label, font: NSFont.systemFont(ofSize: 12), maxWidth: 56)
+    }
+
+    private func applyGroupBadge(to item: NSMenuItem, groupName: String, now: String, tabLocation: CGFloat) {
+        let title = cleanTitle(groupName)
+        item.title = title
+        let badge = groupBadgeText(now: now)
+        guard !badge.isEmpty, tabLocation > 0 else {
+            item.attributedTitle = nil
+            return
+        }
+        let para = NSMutableParagraphStyle()
+        para.tabStops = [NSTextTab(textAlignment: .right, location: tabLocation)]
+        let attr = NSMutableAttributedString(string: title, attributes: [
+            .font: NSFont.menuFont(ofSize: 0),
+            .paragraphStyle: para
+        ])
+        attr.append(NSAttributedString(string: "\t" + badge, attributes: [
+            .font: NSFont.systemFont(ofSize: 12),
+            .foregroundColor: NSColor.secondaryLabelColor,
+            .paragraphStyle: para
+        ]))
+        item.attributedTitle = attr
+    }
+
+    private func groupBadgeTabLocation(otherTitles: [String], groups: [ProxyGroupInfo]) -> CGFloat {
+        let menuFont = NSFont.menuFont(ofSize: 0)
+        let badgeFont = NSFont.systemFont(ofSize: 12)
+        let w: (String, NSFont) -> CGFloat = { s, f in ceil((s as NSString).size(withAttributes: [.font: f]).width) }
+        var loc = otherTitles.map { w($0, menuFont) }.max() ?? 0
+        for g in groups {
+            let badge = groupBadgeText(now: g.now)
+            guard !badge.isEmpty else { continue }
+            loc = max(loc, w(cleanTitle(g.name), menuFont) + 16 + w(badge, badgeFont))
+        }
+        return loc
+    }
+
+    private func makeGroupMenuItem(_ grp: ProxyGroupInfo, badgeTabLocation: CGFloat = 0) -> NSMenuItem {
         let item = NSMenuItem(title: cleanTitle(grp.name), action: nil, keyEquivalent: "")
+        applyGroupBadge(to: item, groupName: grp.name, now: grp.now, tabLocation: badgeTabLocation)
         let isGlobalMode = state.mode.contains("全局") || state.mode.lowercased().contains("global")
         if isGlobalMode,
            let globalInfo = state.proxiesRaw["GLOBAL"],
@@ -1878,11 +2001,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         sub.addItem(testItem)
 
         let fastestItem = NSMenuItem()
-        let fastestView = InlineActionRowView(title: "选最快节点", busyTitle: "测速择优中…", width: submenuWidth, hoverCoordinator: hoverCoord) { [weak self, weak sub] done in
+        let fastestView = InlineActionRowView(title: "选最快节点", busyTitle: "测速择优中…", width: submenuWidth, hoverCoordinator: hoverCoord) { [weak self, weak sub, weak item] done in
             guard let self = self else { done(nil, nil); return }
             let groupName = grp.name
 
-            let pickAndSelect: () -> Void = { [weak self, weak sub] in
+            let pickAndSelect: () -> Void = { [weak self, weak sub, weak item] in
                 guard let self = self else { done(nil, nil); return }
                 var bestNode: String?
                 var bestDelay = Int.max
@@ -1922,6 +2045,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                                 maxNameWidth: maxNameWidth
                             )
                             sub?.itemChanged(mItem)
+                        }
+                        if let parentItem = item {
+                            self.applyGroupBadge(to: parentItem, groupName: groupName, now: updatedNow, tabLocation: badgeTabLocation)
+                            parentItem.menu?.itemChanged(parentItem)
                         }
                         self.updateToolTipIfNeeded(up: self.lastUpRate, down: self.lastDownRate)
                         done("已切至最快 \(bestDelay)ms", nil)
@@ -2172,11 +2299,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             menu.addItem(.separator())
             let primary = Array(state.selectors.prefix(2))
             let secondary = Array(state.selectors.dropFirst(2))
-            for grp in primary { menu.addItem(makeGroupMenuItem(grp)) }
+            let otherTitles = ["关闭代理", "开启代理", "更多分组", "配置管理", "连接与日志", "设置…", "退出"]
+                + state.modeList.map { displayModeLabel($0) }
+            let primaryTab = groupBadgeTabLocation(otherTitles: otherTitles, groups: primary)
+            for grp in primary { menu.addItem(makeGroupMenuItem(grp, badgeTabLocation: primaryTab)) }
             if !secondary.isEmpty {
                 let moreItem = NSMenuItem(title: "更多分组", action: nil, keyEquivalent: "")
                 let moreSub = NSMenu()
-                for grp in secondary { moreSub.addItem(makeGroupMenuItem(grp)) }
+                let secondaryTab = groupBadgeTabLocation(otherTitles: [], groups: secondary)
+                for grp in secondary { moreSub.addItem(makeGroupMenuItem(grp, badgeTabLocation: secondaryTab)) }
                 moreItem.submenu = moreSub
                 menu.addItem(moreItem)
             }

@@ -446,6 +446,24 @@ final class SingBoxBackend {
             obj = applyLandingProxyObject(obj, landing: landing)
             modified = true
         }
+        let s = AppSettings.shared
+        if !s.customDirectDomains.isEmpty || !s.customProxyDomains.isEmpty ||
+           !s.customDirectApps.isEmpty || !s.customProxyApps.isEmpty ||
+           !s.lastAppliedDirectDomains.isEmpty || !s.lastAppliedProxyDomains.isEmpty ||
+           !s.lastAppliedDirectApps.isEmpty || !s.lastAppliedProxyApps.isEmpty {
+            obj = applyCustomRulesObject(
+                obj,
+                directDomains: s.customDirectDomains,
+                proxyDomains: s.customProxyDomains,
+                prevDirect: s.lastAppliedDirectDomains,
+                prevProxy: s.lastAppliedProxyDomains,
+                directApps: s.customDirectApps,
+                proxyApps: s.customProxyApps,
+                prevDirectApps: s.lastAppliedDirectApps,
+                prevProxyApps: s.lastAppliedProxyApps
+            )
+            modified = true
+        }
         if let patchedRS = resolveBundledLocalRuleSets(obj) {
             obj = patchedRS
             modified = true
@@ -1001,6 +1019,35 @@ final class SingBoxBackend {
         return proxyPort
     }
 
+    static func isAIRoutingDomain(_ domain: String) -> Bool {
+        let d = domain.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let aiSuffixes = [
+            "anthropic.com", "claude.ai", "claude.com", "clau.de",
+            "openai.com", "chatgpt.com", "oaistatic.com", "oaiusercontent.com", "sora.com",
+            "gemini.google.com", "aistudio.google.com", "generativelanguage.googleapis.com",
+            "deepmind.google", "deepmind.com", "notebooklm.google.com", "labs.google",
+            "perplexity.ai", "grok.com", "x.ai", "poe.com", "cursor.sh", "cursor.com",
+            "copilot.github.com", "githubcopilot.com", "windsurf.com", "codeium.com",
+            "midjourney.com", "elevenlabs.io", "openrouter.ai", "groq.com", "together.ai"
+        ]
+        return aiSuffixes.contains { d == $0 || d.hasSuffix("." + $0) }
+    }
+
+    static func isAIRoutingApp(_ processName: String) -> Bool {
+        var clean = processName.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if clean.hasSuffix(".app") {
+            clean = String(clean.dropLast(4))
+        }
+        let exactSet: Set<String> = [
+            "claude", "chatgpt", "antigravity", "codex", "cursor", "windsurf",
+            "agy", "gemini", "opencode", "aider", "cherry studio", "cherrystudio",
+            "chatbox", "poe", "perplexity", "grok"
+        ]
+        if exactSet.contains(clean) { return true }
+        return clean.contains("claude") || clean.contains("chatgpt") || clean.contains("openai")
+            || clean.contains("antigravity") || clean.contains("codex") || clean.contains("gemini")
+    }
+
     func applyCustomRulesObject(
         _ rawCfg: [String: Any],
         directDomains: [String],
@@ -1018,11 +1065,10 @@ final class SingBoxBackend {
         let newDirectSet = Set(directDomains)
         let newProxySet = Set(proxyDomains)
         let oldDirectAppSet = Set(prevDirectApps)
-        let oldProxyAppSet = Set(prevProxyApps)
         let newDirectAppSet = Set(directApps)
-        let newProxyAppSet = Set(proxyApps)
 
         var primaryProxyTag = "🚀节点选择"
+        var aiProxyTag: String? = nil
         if let outbounds = cfg["outbounds"] as? [[String: Any]] {
             if let exact = outbounds.first(where: { ($0["tag"] as? String)?.contains("节点选择") == true }),
                let t = exact["tag"] as? String {
@@ -1031,7 +1077,30 @@ final class SingBoxBackend {
                       let t = firstSel["tag"] as? String {
                 primaryProxyTag = t
             }
+            if let aiSel = outbounds.first(where: { ob in
+                guard (ob["type"] as? String) == "selector",
+                      let tag = ob["tag"] as? String else { return false }
+                let upper = tag.uppercased()
+                return upper.contains("AI") || upper.contains("OPENAI") || upper.contains("CLAUDE") || upper.contains("GPT") || upper.contains("GEMINI")
+            }), let t = aiSel["tag"] as? String, t != primaryProxyTag {
+                aiProxyTag = t
+            }
         }
+
+        let splitByAI: ([String], (String) -> Bool) -> (ai: [String], general: [String]) = { items, predicate in
+            guard aiProxyTag != nil else { return ([], items) }
+            var ai: [String] = []
+            var general: [String] = []
+            for item in items {
+                if predicate(item) { ai.append(item) } else { general.append(item) }
+            }
+            return (ai, general)
+        }
+
+        let oldSplitDomains = splitByAI(prevProxy, Self.isAIRoutingDomain)
+        let newSplitDomains = splitByAI(proxyDomains, Self.isAIRoutingDomain)
+        let oldSplitApps = splitByAI(prevProxyApps, Self.isAIRoutingApp)
+        let newSplitApps = splitByAI(proxyApps, Self.isAIRoutingApp)
 
         let buildAppPathRegexes: ([String]) -> [String] = { names in
             names.compactMap { raw -> String? in
@@ -1044,8 +1113,34 @@ final class SingBoxBackend {
         }
         let oldDirectAppRegexSet = Set(buildAppPathRegexes(prevDirectApps))
         let newDirectAppRegexSet = Set(buildAppPathRegexes(directApps))
-        let oldProxyAppRegexSet = Set(buildAppPathRegexes(prevProxyApps))
-        let newProxyAppRegexSet = Set(buildAppPathRegexes(proxyApps))
+
+        var proxyOutboundTags: Set<String> = [primaryProxyTag]
+        if let ai = aiProxyTag { proxyOutboundTags.insert(ai) }
+
+        let nonEmptySets: ([[String]]) -> [Set<String>] = { lists in
+            lists.compactMap { list in
+                let s = Set(list)
+                return s.isEmpty ? nil : s
+            }
+        }
+        let proxyDomainRemovalSets = nonEmptySets([
+            prevProxy, proxyDomains,
+            oldSplitDomains.ai, oldSplitDomains.general,
+            newSplitDomains.ai, newSplitDomains.general
+        ])
+        let proxyAppRemovalSets = nonEmptySets([
+            prevProxyApps, proxyApps,
+            oldSplitApps.ai, oldSplitApps.general,
+            newSplitApps.ai, newSplitApps.general
+        ])
+        let proxyAppRegexRemovalSets = nonEmptySets([
+            buildAppPathRegexes(prevProxyApps),
+            buildAppPathRegexes(proxyApps),
+            buildAppPathRegexes(oldSplitApps.ai),
+            buildAppPathRegexes(oldSplitApps.general),
+            buildAppPathRegexes(newSplitApps.ai),
+            buildAppPathRegexes(newSplitApps.general)
+        ])
 
         if var route = cfg["route"] as? [String: Any],
            var rules = route["rules"] as? [[String: Any]] {
@@ -1058,7 +1153,7 @@ final class SingBoxBackend {
                     if ob == "DIRECT" && ((!oldDirectSet.isEmpty && s == oldDirectSet) || (!newDirectSet.isEmpty && s == newDirectSet)) {
                         return true
                     }
-                    if ob == primaryProxyTag && ((!oldProxySet.isEmpty && s == oldProxySet) || (!newProxySet.isEmpty && s == newProxySet)) {
+                    if proxyOutboundTags.contains(ob) && proxyDomainRemovalSets.contains(s) {
                         return true
                     }
                 }
@@ -1067,7 +1162,7 @@ final class SingBoxBackend {
                     if ob == "DIRECT" && ((!oldDirectAppSet.isEmpty && s == oldDirectAppSet) || (!newDirectAppSet.isEmpty && s == newDirectAppSet)) {
                         return true
                     }
-                    if ob == primaryProxyTag && ((!oldProxyAppSet.isEmpty && s == oldProxyAppSet) || (!newProxyAppSet.isEmpty && s == newProxyAppSet)) {
+                    if proxyOutboundTags.contains(ob) && proxyAppRemovalSets.contains(s) {
                         return true
                     }
                 }
@@ -1076,7 +1171,7 @@ final class SingBoxBackend {
                     if ob == "DIRECT" && ((!oldDirectAppRegexSet.isEmpty && s == oldDirectAppRegexSet) || (!newDirectAppRegexSet.isEmpty && s == newDirectAppRegexSet)) {
                         return true
                     }
-                    if ob == primaryProxyTag && ((!oldProxyAppRegexSet.isEmpty && s == oldProxyAppRegexSet) || (!newProxyAppRegexSet.isEmpty && s == newProxyAppRegexSet)) {
+                    if proxyOutboundTags.contains(ob) && proxyAppRegexRemovalSets.contains(s) {
                         return true
                     }
                 }
@@ -1103,9 +1198,16 @@ final class SingBoxBackend {
                     toInsert.append(["action": "route", "process_path_regex": regexes, "outbound": "DIRECT"])
                 }
             }
-            if !proxyApps.isEmpty {
-                toInsert.append(["action": "route", "process_name": proxyApps, "outbound": primaryProxyTag])
-                let regexes = buildAppPathRegexes(proxyApps)
+            if let aiTag = aiProxyTag, !newSplitApps.ai.isEmpty {
+                toInsert.append(["action": "route", "process_name": newSplitApps.ai, "outbound": aiTag])
+                let regexes = buildAppPathRegexes(newSplitApps.ai)
+                if !regexes.isEmpty {
+                    toInsert.append(["action": "route", "process_path_regex": regexes, "outbound": aiTag])
+                }
+            }
+            if !newSplitApps.general.isEmpty {
+                toInsert.append(["action": "route", "process_name": newSplitApps.general, "outbound": primaryProxyTag])
+                let regexes = buildAppPathRegexes(newSplitApps.general)
                 if !regexes.isEmpty {
                     toInsert.append(["action": "route", "process_path_regex": regexes, "outbound": primaryProxyTag])
                 }
@@ -1113,8 +1215,11 @@ final class SingBoxBackend {
             if !directDomains.isEmpty {
                 toInsert.append(["action": "route", "domain_suffix": directDomains, "outbound": "DIRECT"])
             }
-            if !proxyDomains.isEmpty {
-                toInsert.append(["action": "route", "domain_suffix": proxyDomains, "outbound": primaryProxyTag])
+            if let aiTag = aiProxyTag, !newSplitDomains.ai.isEmpty {
+                toInsert.append(["action": "route", "domain_suffix": newSplitDomains.ai, "outbound": aiTag])
+            }
+            if !newSplitDomains.general.isEmpty {
+                toInsert.append(["action": "route", "domain_suffix": newSplitDomains.general, "outbound": primaryProxyTag])
             }
             if !toInsert.isEmpty {
                 rules.insert(contentsOf: toInsert, at: min(insertIdx, rules.count))

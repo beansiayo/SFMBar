@@ -2,6 +2,18 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.3] - 2026-12-11
+
+### Added
+- **AI-Aware Routing Split (`AI 域名/应用自动走 AI 分组`)**: When the active profile contains a dedicated AI selector group (e.g. `AI`, `OpenAI`, `Claude`, `GPT`, `Gemini`), AI-related forced-proxy domains and app/CLI process names are automatically routed to that group, while other forced-proxy entries keep using the primary node group. The AI development preset now relies on this split and keeps only `github.com` / `huggingface.co` in the explicit proxy-domain list.
+- **Node Group Badges (`分组当前节点徽标`)**: Menu group rows now show a compact right-aligned badge for the current node (`🇺🇸 06`, `跟随`, `直连`, `落地`) without widening the menu; the badge refreshes after “选最快节点”.
+
+### Fixed
+- **Menu Bar Icon Double-Flicker (`图标开关闪烁`)**: The 1-second traffic poll could reset the icon to “off” using the stale `state.isConnected` value while a toggle was still starting, producing an on → off → on flicker. The poll now leaves the optimistic icon untouched until the toggle completes.
+- **Dropped Clicks During Toggle (`快速开关丢点击`)**: Clicking off and then quickly on (or vice versa) while the daemon was still starting/stopping silently dropped the second click. The latest intent is now queued and executed immediately after the in-flight toggle finishes.
+- **Stale Poll Results (`旧状态覆盖新状态`)**: The 8-second lightweight status poll and full state refresh now carry a generation token, so a response initiated before a toggle can no longer overwrite the post-toggle state or icon.
+- **Faster Start-Failure Feedback (`启动失败反馈`)**: If `sfmbar-ctl start` fails immediately (e.g. `sing-box check` rejects the config), the app now skips the 5-second readiness wait and surfaces the command output in the failure notification.
+
 ## [1.1.2] - 2026-12-09
 
 ### Fixed & Improved
