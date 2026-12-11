@@ -17,6 +17,7 @@ Pure Swift / AppKit · Zero Electron · Native `LaunchDaemon` · Universal (`arm
   <img alt="Swift 5" src="https://img.shields.io/badge/Swift-5%20%C2%B7%20AppKit-F05138?style=flat-square&logo=swift&logoColor=white" />
   <img alt="sing-box" src="https://img.shields.io/badge/Kernel-sing--box-0A84FF?style=flat-square" />
   <img alt="License MIT" src="https://img.shields.io/badge/License-MIT-34C759?style=flat-square" />
+  <img alt="Latest Release" src="https://img.shields.io/github/v/release/beansiayo/SFMBar?style=flat-square" />
 </p>
 
 <p>
@@ -39,17 +40,18 @@ Pure Swift / AppKit · Zero Electron · Native `LaunchDaemon` · Universal (`arm
 
 | Native & Lightweight | Rock-Solid Stability | Thoughtfully Minimal |
 | :--- | :--- | :--- |
-| Written in pure Swift & AppKit with zero Electron or WebView overhead. Pauses polling on sleep; idles under `0.5%` CPU. | Manages Homebrew's native `sing-box` LaunchDaemon directly with ephemeral macOS DNS takeover and automatic restore—no hung tunnels or DNS leaks. | Fixed-width zero-jitter menu bar, native template icons for Light/Dark/unfocused dimming, and built for CLI & AI coding workflows. |
+| Written in pure Swift & AppKit with zero Electron or WebView overhead. Pauses polling on sleep; idles under `0.5%` CPU. | Manages the native `sing-box` LaunchDaemon (bundled Universal kernel or Homebrew) with ephemeral macOS DNS takeover and automatic restore—no hung tunnels or DNS leaks. | Fixed-width zero-jitter menu bar, native template icons for Light/Dark/unfocused dimming, and built for CLI & AI coding workflows. |
 
 ---
 
 ## Features
 
 - **Effortless Menu Bar & Customizable Hotkeys**: Left-click to toggle TUN proxy, right-click for a compact menu; customizable native global shortcuts (default `⌥⌘P` toggle proxy, `⌥⌘D` diagnostics, interactive key recorder) requiring zero Accessibility permissions; hover tooltip summarizes active profile, node, speed, and remaining quota.
+- **Stable Toggle Experience**: Rapid off → on taps are queued instead of dropped, and the menu bar icon switches only once to the final state—no on → off → on flicker while the kernel starts.
 - **Appearance, Speed Meter & Compact Tabbed Settings**: 4 SF Symbol icon themes, 5 traffic activity indicators, and 7 fixed-width zero-jitter speed styles with a 3-second live preview, organized in a clean 4-tab macOS Settings window.
-- **In-Place Latency Test & Sticky Failover**: Test group delays in place without closing the menu, pick the fastest node in one click, and enable sticky failover (keeps the same exit IP while healthy; switches automatically only after consecutive probe failures).
+- **In-Place Latency Test, Node Badges & Sticky Failover**: Test group delays in place without closing the menu, see a compact current-node badge on every group row (`🇺🇸 06` / `Follow` / `Direct` / `Landing`), pick the fastest node in one click with the badge refreshing instantly, and enable sticky failover (keeps the same exit IP while healthy; switches automatically only after consecutive probe failures).
 - **Unified Profile & Quota Cards**: Add remote subscriptions, local JSON files, or pasted JSON (pre-validated with `sing-box check`); view remaining traffic, expiry date, usage progress bar, and manual refresh in one card, with 12h/24h silent auto-updates.
-- **Domain / App / CLI Routing, AI Landing Chain & IPv6**: Manage forced direct/proxy domain suffixes, desktop apps, and CLI binaries (matches both `process_name` and `.app` helper sub-processes while preserving localhost/LAN direct rules; includes `.app` / CLI / running-process picker & AI dev presets); route AI traffic through a clean landing chain (`Transit → SOCKS5 / HTTP / Shadowsocks / VLESS`); switch between 4 IPv6 modes with live reload.
+- **Domain / App / CLI Routing, AI-Aware Grouping, AI Landing Chain & IPv6**: Manage forced direct/proxy domain suffixes, desktop apps, and CLI binaries (matches both `process_name` and `.app` helper sub-processes while preserving localhost/LAN direct rules; includes `.app` / CLI / running-process picker & AI dev presets); when the active profile has a dedicated AI group (`AI` / `OpenAI` / `Claude` / `GPT` / `Gemini`), forced-proxy AI domains and AI apps/CLIs are routed to that group automatically while other entries keep using the primary group; route AI traffic through a clean landing chain (`Transit → SOCKS5 / HTTP / Shadowsocks / VLESS`); switch between 4 IPv6 modes with live reload.
 - **Live Connections, Domain Diagnostics & Exit Audit**: Search and close live connections, tail `sing-box.log`, copy terminal proxy commands, and run on-demand 5-step domain diagnostics or Exit IP & AI unlock checks (Claude / OpenAI / Gemini / GitHub)—plus in-app `sing-box` kernel and SFMBar update checks.
 
 ---
@@ -67,6 +69,12 @@ Pure Swift / AppKit · Zero Electron · Native `LaunchDaemon` · Universal (`arm
 
 ```bash
 brew install --cask --no-quarantine beansiayo/tap/sfmbar
+```
+
+To upgrade an existing install:
+
+```bash
+brew upgrade --cask sfmbar
 ```
 
 **Option B: Download Prebuilt Universal Binary (Zero Dependencies)**
@@ -133,6 +141,14 @@ make daemon-install    # Install/reinstall native sing-box LaunchDaemon
 make daemon-uninstall  # Uninstall LaunchDaemon (preserves profiles)
 make clean             # Remove build/ and dist/
 ```
+
+---
+
+## Uninstall
+
+1. Open Settings and uninstall the kernel service (or run `make daemon-uninstall`).
+2. Move `/Applications/SFMBar.app` to Trash.
+3. Optionally delete `~/Library/Application Support/SFMBar` to remove profiles and cache.
 
 ---
 
