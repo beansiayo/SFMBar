@@ -277,6 +277,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var installedKernelVersion: String?
     private var availableKernelVersion: String?
     private var isKernelBusy = false
+    private var cachedLoginItemEnabled: Bool?
     private var availableAppReleaseURL: URL?
     private var isAppUpdateBusy = false
 
@@ -696,7 +697,17 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         thresholdPopup.isEnabled = (s.trafficStyle != .off || s.speedStyle == .autoTwoRows)
         if let idx = SpeedDisplayStyle.allCases.firstIndex(of: s.speedStyle) { speedStylePopup.selectItem(at: idx) }
 
-        loginSwitch.state = isLoginItemEnabled() ? .on : .off
+        if let cached = cachedLoginItemEnabled {
+            loginSwitch.state = cached ? .on : .off
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            guard let self = self else { return }
+            let enabled = self.isLoginItemEnabled()
+            DispatchQueue.main.async {
+                self.cachedLoginItemEnabled = enabled
+                self.loginSwitch.state = enabled ? .on : .off
+            }
+        }
         autoStartProxySwitch.state = s.autoStartProxyOnLaunch ? .on : .off
         flushNetworkSwitch.state = s.flushOnNetworkChange ? .on : .off
         autoFailoverSwitch.state = s.autoFailover ? .on : .off
@@ -722,20 +733,20 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         uninstallDaemonBtn.isHidden = !installed
 
         if !isKernelBusy {
-            let ver = SingBoxBackend.shared.currentKernelVersion()
-            installedKernelVersion = ver
-            if let latest = availableKernelVersion, let cur = ver, SingBoxBackend.compareSemVer(cur, latest) < 0 {
-                kernelVersionLabel.stringValue = "v\(cur) → v\(latest)"
-                kernelVersionLabel.textColor = .systemOrange
-                kernelUpdateBtn.title = "更新内核"
-            } else if let cur = ver {
-                kernelVersionLabel.stringValue = "v\(cur)"
+            if let cur = installedKernelVersion {
+                applyKernelVersionUI(cur)
+            } else {
+                kernelVersionLabel.stringValue = "检测中…"
                 kernelVersionLabel.textColor = .secondaryLabelColor
                 kernelUpdateBtn.title = "检查更新"
-            } else {
-                kernelVersionLabel.stringValue = "未安装"
-                kernelVersionLabel.textColor = .systemOrange
-                kernelUpdateBtn.title = "检查更新"
+            }
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                let ver = SingBoxBackend.shared.currentKernelVersion()
+                DispatchQueue.main.async {
+                    guard let self = self, !self.isKernelBusy else { return }
+                    self.installedKernelVersion = ver
+                    self.applyKernelVersionUI(ver)
+                }
             }
         }
 
@@ -743,6 +754,22 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             appVersionLabel.stringValue = "v\(SingBoxBackend.shared.currentAppVersion())"
             appVersionLabel.textColor = .secondaryLabelColor
             appUpdateBtn.title = "检查更新"
+        }
+    }
+
+    private func applyKernelVersionUI(_ ver: String?) {
+        if let latest = availableKernelVersion, let cur = ver, SingBoxBackend.compareSemVer(cur, latest) < 0 {
+            kernelVersionLabel.stringValue = "v\(cur) → v\(latest)"
+            kernelVersionLabel.textColor = .systemOrange
+            kernelUpdateBtn.title = "更新内核"
+        } else if let cur = ver {
+            kernelVersionLabel.stringValue = "v\(cur)"
+            kernelVersionLabel.textColor = .secondaryLabelColor
+            kernelUpdateBtn.title = "检查更新"
+        } else {
+            kernelVersionLabel.stringValue = "未安装"
+            kernelVersionLabel.textColor = .systemOrange
+            kernelUpdateBtn.title = "检查更新"
         }
     }
 
@@ -783,6 +810,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     @objc private func loginSwitchChanged(_ sender: NSSwitch) {
         let enable = (sender.state == .on)
+        cachedLoginItemEnabled = enable
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             self?.setLoginItemEnabled(enable)
         }

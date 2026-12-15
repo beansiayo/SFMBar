@@ -337,6 +337,27 @@ private func testKernelLogErrorAnalyzer() {
     expect(counts["DIRECT"] == nil, "ignores DIRECT errors")
 }
 
+private func testWrapperSingBoxPathExtraction() {
+    let wrapper = """
+    #!/usr/bin/env bash
+    set -euo pipefail
+    SING_BOX="/usr/local/libexec/sfmbar-sing-box"
+    DATA_DIR="/Users/test/Library/Application Support/SFMBar"
+    """
+    expect(
+        SingBoxBackend.extractSingBoxPath(fromWrapperText: wrapper) == "/usr/local/libexec/sfmbar-sing-box",
+        "extracts SING_BOX path from sfmbar-run wrapper"
+    )
+    expect(
+        SingBoxBackend.extractSingBoxPath(fromWrapperText: "SING_BOX='/opt/homebrew/bin/sing-box'\n") == "/opt/homebrew/bin/sing-box",
+        "extracts single-quoted SING_BOX path"
+    )
+    expect(
+        SingBoxBackend.extractSingBoxPath(fromWrapperText: "echo hello\n") == nil,
+        "returns nil when SING_BOX missing"
+    )
+}
+
 @main
 struct SFMBarTestRunner {
     static func main() {
@@ -355,6 +376,7 @@ struct SFMBarTestRunner {
         testTailLogReaderUTF8AndBounds()
         testProxyTrafficTracker()
         testKernelLogErrorAnalyzer()
+        testWrapperSingBoxPathExtraction()
 
         if failedMessages.isEmpty {
             print("ALL TESTS PASSED (\(passedCount) assertions)")

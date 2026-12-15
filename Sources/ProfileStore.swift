@@ -51,18 +51,45 @@ final class SingBoxBackend {
         try? FileManager.default.createDirectory(atPath: ruleSetsDir, withIntermediateDirectories: true)
     }
 
+    /// Parses `SING_BOX="/path/to/sing-box"` from `/usr/local/libexec/sfmbar-run` or `sfmbar-ctl`.
+    static func extractSingBoxPath(fromWrapperText text: String) -> String? {
+        for rawLine in text.split(separator: "\n") {
+            let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard line.hasPrefix("SING_BOX=") else { continue }
+            var val = String(line.dropFirst("SING_BOX=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if (val.hasPrefix("\"") && val.hasSuffix("\"")) || (val.hasPrefix("'") && val.hasSuffix("'")) {
+                val = String(val.dropFirst().dropLast())
+            }
+            if !val.isEmpty { return val }
+        }
+        return nil
+    }
+
     var singBoxBinaryPath: String? {
         let fm = FileManager.default
-        // 1. Inspect the exact binary configured in the installed LaunchDaemon plist
+        // 1. Inspect the exact binary configured in the installed LaunchDaemon plist (unwrapping sfmbar-run if used)
         let plistPath = "/Library/LaunchDaemons/io.sfmbar.singbox.plist"
         if let data = try? Data(contentsOf: URL(fileURLWithPath: plistPath)),
            let plist = try? PropertyListSerialization.propertyList(from: data, format: nil) as? [String: Any],
            let args = plist["ProgramArguments"] as? [String],
-           let first = args.first,
-           fm.isExecutableFile(atPath: first) {
-            return first
+           let first = args.first {
+            if URL(fileURLWithPath: first).lastPathComponent == "sfmbar-run" {
+                if let script = try? String(contentsOfFile: first, encoding: .utf8),
+                   let unwrapped = Self.extractSingBoxPath(fromWrapperText: script),
+                   fm.isExecutableFile(atPath: unwrapped) {
+                    return unwrapped
+                }
+            } else if fm.isExecutableFile(atPath: first) {
+                return first
+            }
         }
-        // 2. Fallback to managed standalone binary, Homebrew, or bundled binary
+        // 2. Check sfmbar-ctl for the configured SING_BOX path
+        if let ctlText = try? String(contentsOfFile: ctlPath, encoding: .utf8),
+           let fromCtl = Self.extractSingBoxPath(fromWrapperText: ctlText),
+           fm.isExecutableFile(atPath: fromCtl) {
+            return fromCtl
+        }
+        // 3. Fallback to managed standalone binary, Homebrew, or bundled binary
         var candidates = [
             "/usr/local/libexec/sfmbar-sing-box",
             "/opt/homebrew/bin/sing-box",

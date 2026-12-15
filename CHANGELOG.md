@@ -2,6 +2,13 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.6] - 2026-12-15
+
+### Fixed
+- **Kernel Version Detection With `sfmbar-run` Wrapper (`内核版本误显示未安装`)**: `singBoxBinaryPath` now unwraps the real `SING_BOX` executable path from `/usr/local/libexec/sfmbar-run` (and `sfmbar-ctl`) instead of executing the wrapper script directly, fixing false “未安装” labels and config validation when using the crash-safe LaunchDaemon wrapper.
+- **Instant Settings Window Launch (`设置窗口秒开`)**: Moved synchronous `osascript` login-item inspection and `sing-box version` queries off the main thread onto background queues with caching so opening Settings no longer stalls the UI.
+- **Defensive Root Guard in `sfmbar-run`**: Rejects accidental non-root invocations immediately before registering the DNS cleanup `EXIT` trap.
+
 ## [1.1.5] - 2026-12-15
 
 ### Performance & Architecture

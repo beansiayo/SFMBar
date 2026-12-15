@@ -113,6 +113,11 @@ cat > "$WRAPPER_PATH" <<EOF
 #!/usr/bin/env bash
 set -euo pipefail
 
+if [[ "\$(id -u)" -ne 0 ]]; then
+  echo "sfmbar-run must be executed as root" >&2
+  exit 1
+fi
+
 SING_BOX="$SING_BOX_BIN"
 DATA_DIR="$DATA_DIR"
 ACTIVE_CFG="$DATA_DIR/active.json"
