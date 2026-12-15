@@ -2,6 +2,18 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.5] - 2026-12-15
+
+### Performance & Architecture
+- **Hybrid WebSocket Traffic Monitor (`长连接低开销流量监控`)**: Replaced 1 Hz full `/connections` (~58 KB/s) HTTP polling with a persistent `ws://127.0.0.1:9090/traffic` stream (~27 bytes/s). When traffic is idle or below threshold, `/connections` is skipped completely; during active traffic, non-blocking `async/await` + minimal `Codable` decoding isolates proxy-only speed without locking the kernel table unnecessarily.
+- **Zero-Lag Right-Click Menu (`右键菜单零阻塞`)**: `showContextMenu` now opens instantaneously from the cached state snapshot and refreshes asynchronously in the background instead of blocking the main thread on synchronous Clash API calls.
+- **Bounded 64 KB Tail Log Reader (`尾部 O(1) 日志读取`)**: Kernel log viewing and error notifications now seek directly to the last 64 KB of `sing-box.log` with UTF-8 boundary safety instead of loading entire multi-MB log files into memory.
+- **Extracted `ClashAPIClient` & Unit Tests (`核心单测接入 CI`)**: Separated Clash API / WebSocket logic into `Sources/ClashAPIClient.swift` and added 47 automated unit tests (`make test`, run in CI & Release workflows) covering config normalization, IPv6 policies, DNS loop prevention, custom/AI rule idempotency, tail log reading, traffic delta tracking, and log error analysis.
+
+### Reliability
+- **Fast Error-Burst Auto-Failover (`高频断连 15 秒级切节点`)**: Added an O(1) `stat()`-gated log monitor that detects active manual nodes suffering repeated `connection reset by peer` / `i/o timeout` bursts (≥5 errors within 45s) and triggers rapid failover while avoiding other noisy nodes (with 90s cooldown).
+- **Crash-Safe Root Daemon Wrapper (`内核退出自动恢复系统 DNS`)**: LaunchDaemon now runs `sing-box` through `/usr/local/libexec/sfmbar-run` with an `EXIT` trap that always clears the volatile macOS DNS override (`State:/Network/Service/io.sfmbar/DNS`) and rotates logs >5 MB, guaranteeing DNS recovery even if `SFMBar.app` is closed when the kernel exits. Also removed the implicit `/usr/bin/python3` dependency from `sfmbar-ctl`.
+
 ## [1.1.4] - 2026-12-11
 
 ### Fixed

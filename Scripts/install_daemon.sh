@@ -93,6 +93,7 @@ if [[ -z "$SING_BOX_BIN" ]]; then
 fi
 
 CTL_PATH="/usr/local/libexec/sfmbar-ctl"
+WRAPPER_PATH="/usr/local/libexec/sfmbar-run"
 PLIST_PATH="/Library/LaunchDaemons/io.sfmbar.singbox.plist"
 SUDOERS_PATH="/etc/sudoers.d/sfmbar-singbox"
 LABEL="io.sfmbar.singbox"
@@ -106,6 +107,52 @@ for OLD_PLIST in /Library/LaunchDaemons/com.*.sfmbar.singbox.plist; do
   fi
 done
 
+# Crash-safe root wrapper: guarantees volatile macOS DNS override is cleared
+# immediately on ANY sing-box exit (normal stop, panic, OOM, SIGKILL), even if GUI is closed.
+cat > "$WRAPPER_PATH" <<EOF
+#!/usr/bin/env bash
+set -euo pipefail
+
+SING_BOX="$SING_BOX_BIN"
+DATA_DIR="$DATA_DIR"
+ACTIVE_CFG="$DATA_DIR/active.json"
+LOG_FILE="$DATA_DIR/sing-box.log"
+CHILD_PID=""
+
+clear_dns() {
+  /usr/sbin/scutil >/dev/null 2>&1 <<'SCUTIL_EOF' || true
+remove State:/Network/Service/io.sfmbar/DNS
+quit
+SCUTIL_EOF
+  /usr/bin/dscacheutil -flushcache >/dev/null 2>&1 || true
+  /usr/bin/killall -HUP mDNSResponder >/dev/null 2>&1 || true
+}
+
+on_signal() {
+  if [[ -n "\$CHILD_PID" ]] && kill -0 "\$CHILD_PID" 2>/dev/null; then
+    kill -TERM "\$CHILD_PID" 2>/dev/null || true
+    wait "\$CHILD_PID" 2>/dev/null || true
+  fi
+  exit 0
+}
+
+trap 'clear_dns' EXIT
+trap 'on_signal' INT TERM HUP
+
+if [[ -f "\$LOG_FILE" ]]; then
+  LOG_BYTES="\$(stat -f '%z' "\$LOG_FILE" 2>/dev/null || echo 0)"
+  if [[ "\$LOG_BYTES" -gt 5242880 ]]; then
+    : > "\$LOG_FILE"
+  fi
+fi
+
+"\$SING_BOX" run -c "\$ACTIVE_CFG" -D "\$DATA_DIR" &
+CHILD_PID=\$!
+wait "\$CHILD_PID"
+EOF
+chown root:wheel "$WRAPPER_PATH"
+chmod 755 "$WRAPPER_PATH"
+
 cat > "$PLIST_PATH" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -115,12 +162,7 @@ cat > "$PLIST_PATH" <<EOF
     <string>$LABEL</string>
     <key>ProgramArguments</key>
     <array>
-        <string>$SING_BOX_BIN</string>
-        <string>run</string>
-        <string>-c</string>
-        <string>$DATA_DIR/active.json</string>
-        <string>-D</string>
-        <string>$DATA_DIR</string>
+        <string>$WRAPPER_PATH</string>
     </array>
     <key>WorkingDirectory</key>
     <string>$DATA_DIR</string>
@@ -165,21 +207,17 @@ ensure_loaded() {
 }
 
 resolve_tun_dns() {
-  /usr/bin/python3 -c '
-import json, ipaddress, sys
-try:
-    with open(sys.argv[1]) as f:
-        d = json.load(f)
-    for ib in d.get("inbounds", []):
-        if ib.get("type") == "tun":
-            for a in ib.get("address", []):
-                if ":" not in a:
-                    print(str(ipaddress.IPv4Interface(a).ip + 1))
-                    raise SystemExit(0)
-except Exception:
-    pass
-print("172.19.0.2")
-' "\$ACTIVE_CFG" 2>/dev/null || echo "172.19.0.2"
+  local cidr ip
+  cidr="\$(grep -Eo '"172\.19\.[0-9]+\.[0-9]+/[0-9]{1,2}"' "\$ACTIVE_CFG" 2>/dev/null | head -n 1 | tr -d '"' || true)"
+  if [[ -z "\$cidr" ]]; then
+    cidr="\$(grep -Eo '"[0-9]+\.[0-9]+\.[0-9]+\.1/(2[4-9]|30)"' "\$ACTIVE_CFG" 2>/dev/null | head -n 1 | tr -d '"' || true)"
+  fi
+  ip="\${cidr%%/*}"
+  if [[ "\$ip" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] && [[ "\${BASH_REMATCH[4]}" -lt 254 ]]; then
+    echo "\${BASH_REMATCH[1]}.\${BASH_REMATCH[2]}.\${BASH_REMATCH[3]}.\$((\${BASH_REMATCH[4]} + 1))"
+    return 0
+  fi
+  echo "172.19.0.2"
 }
 
 flush_macos_dns() {

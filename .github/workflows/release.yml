@@ -54,6 +54,9 @@ jobs:
           curl -fsSL --retry 3 "${GEOIP_BASE}/geoip-cn.srs" -o "Resources/rule-sets/geoip-cn.srs"
           ls -lh Resources/rule-sets/
 
+      - name: Run unit tests
+        run: make test
+
       - name: Build Universal release archive
         env:
           SIGN_IDENTITY: ""

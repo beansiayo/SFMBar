@@ -16,6 +16,9 @@ jobs:
       - name: Verify Swift toolchain
         run: swiftc --version
 
+      - name: Run unit tests
+        run: make test
+
       - name: Build Universal SFMBar.app
         run: make dist
 

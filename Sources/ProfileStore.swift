@@ -408,6 +408,60 @@ final class SingBoxBackend {
         configsDir + "/" + entry.fileName
     }
 
+    /// Reads at most the last `maxBytes` of a log file using O(1) seek, safe on multi-MB logs and multi-byte UTF-8.
+    static func readLogTail(atPath path: String, maxBytes: Int = 65_536, maxLines: Int = 300) -> String? {
+        guard let fh = FileHandle(forReadingAtPath: path) else { return nil }
+        defer { try? fh.close() }
+
+        let fileSize: UInt64
+        do {
+            fileSize = try fh.seekToEnd()
+        } catch {
+            return nil
+        }
+        if fileSize == 0 { return "" }
+
+        let cap = UInt64(max(1024, maxBytes))
+        let startOffset: UInt64 = fileSize > cap ? (fileSize - cap) : 0
+        do {
+            try fh.seek(toOffset: startOffset)
+        } catch {
+            return nil
+        }
+
+        let data: Data
+        do {
+            data = try fh.readToEnd() ?? Data()
+        } catch {
+            return nil
+        }
+
+        var text = String(decoding: data, as: UTF8.self)
+        // Drop potentially truncated leading partial line when we seeked past offset 0
+        if startOffset > 0, let firstNewline = text.firstIndex(of: "\n") {
+            text = String(text[text.index(after: firstNewline)...])
+        }
+        if maxLines > 0 {
+            let lines = text.split(separator: "\n", omittingEmptySubsequences: false)
+            if lines.count > maxLines {
+                return lines.suffix(maxLines).joined(separator: "\n")
+            }
+        }
+        return text
+    }
+
+    func readKernelLogTail(maxBytes: Int = 65_536, maxLines: Int = 300) -> String? {
+        Self.readLogTail(atPath: logFilePath, maxBytes: maxBytes, maxLines: maxLines)
+    }
+
+    func logFileSizeBytes() -> UInt64 {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: logFilePath),
+              let num = attrs[.size] as? NSNumber else {
+            return 0
+        }
+        return num.uint64Value
+    }
+
     @discardableResult
     func syncActiveConfigFromSelected() -> Bool {
         let profiles = loadProfiles()

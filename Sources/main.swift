@@ -107,7 +107,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let blinkPhase: Bool
     }
 
-    private let apiBase = "http://127.0.0.1:9090"
+    private let apiClient = ClashAPIClient(baseURL: "http://127.0.0.1:9090")
     private let usageRefreshInterval: TimeInterval = 6 * 3600
     private let backend = SingBoxBackend.shared
 
@@ -122,13 +122,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var isScreenAsleep = false
     private var userExpectedConnected = false
     private var timer: Timer?
-    private var trafficTimer: Timer?
     private var autoUpdateTimer: Timer?
     private var failoverTimer: Timer?
+    private var errorWatchTimer: Timer?
     private var blinkTimer: Timer?
     private var blinkPhase = false
     private var isAutoUpdatingSubs = false
     private var isRunningFailover = false
+    private var lastObservedLogSize: UInt64 = 0
+    private var lastFastFailoverByGroup: [String: Date] = [:]
+    private var trafficReconnectWorkItem: DispatchWorkItem?
     private var pathMonitor: NWPathMonitor?
     private let pathMonitorQueue = DispatchQueue(label: "io.sfmbar.netmonitor", qos: .utility)
     private var lastNetworkSignature: String?
@@ -141,23 +144,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var cachedUsageURL: String = ""
     private var lastUpRate: Int64 = 0
     private var lastDownRate: Int64 = 0
-    private var prevProxyConnBytes: [String: (up: Int64, down: Int64)]? = nil
-    private var isPollingTraffic = false
+    private var proxyTrafficTracker = ProxyTrafficTracker()
+    private var isSamplingConnections = false
     private var isDemoRunning = false
     private var settingsController: SettingsWindowController?
     private var configManagerController: ConfigManagerWindowController?
     private var diagnosticsController: DiagnosticsWindowController?
     private let hotKeyManager = GlobalHotKeyManager()
     private lazy var spinnerFrames: [NSImage] = makeSpinnerFrames()
-    private lazy var localAPISession: URLSession = {
-        let cfg = URLSessionConfiguration.ephemeral
-        cfg.urlCache = nil
-        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
-        cfg.httpMaximumConnectionsPerHost = 2
-        cfg.timeoutIntervalForRequest = 1.0
-        cfg.timeoutIntervalForResource = 5.0
-        return URLSession(configuration: cfg)
-    }()
 
     // MARK: - Lifecycle
 
@@ -223,6 +217,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     func applicationWillTerminate(_ notification: Notification) {
+        apiClient.stopTrafficStream()
         hotKeyManager.unregisterAll()
     }
 
@@ -269,10 +264,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 self.networkFlushWorkItem?.cancel()
                 let work = DispatchWorkItem { [weak self] in
                     guard let self = self, self.state.isConnected, !self.isToggling else { return }
-                    DispatchQueue.global(qos: .utility).async {
-                        self.sendSimpleAPIRequest(method: "DELETE", path: "/connections")
-                        DispatchQueue.main.async {
-                            self.prevProxyConnBytes = nil
+                    Task { [weak self] in
+                        guard let self = self else { return }
+                        _ = await self.apiClient.send(method: "DELETE", path: "/connections")
+                        await MainActor.run {
+                            self.proxyTrafficTracker.reset()
                         }
                     }
                 }
@@ -308,12 +304,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         stateT.tolerance = 1.5
         timer = stateT
 
-        let trafficT = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
-            self?.pollProxyTrafficAsync()
-        }
-        trafficT.tolerance = 0.15
-        trafficTimer = trafficT
-
         let autoUpdT = Timer.scheduledTimer(withTimeInterval: 1800.0, repeats: true) { [weak self] _ in
             self?.runScheduledSubUpdateIfNeeded()
         }
@@ -325,17 +315,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
         failoverT.tolerance = 30.0
         failoverTimer = failoverT
+
+        let errWatchT = Timer.scheduledTimer(withTimeInterval: 15.0, repeats: true) { [weak self] _ in
+            self?.checkLogErrorsForFastFailover()
+        }
+        errWatchT.tolerance = 3.0
+        errorWatchTimer = errWatchT
+
+        syncTrafficStreamState()
     }
 
     private func stopPollingTimers() {
         timer?.invalidate()
         timer = nil
-        trafficTimer?.invalidate()
-        trafficTimer = nil
         autoUpdateTimer?.invalidate()
         autoUpdateTimer = nil
         failoverTimer?.invalidate()
         failoverTimer = nil
+        errorWatchTimer?.invalidate()
+        errorWatchTimer = nil
+        trafficReconnectWorkItem?.cancel()
+        trafficReconnectWorkItem = nil
+        apiClient.stopTrafficStream()
         stopBlinkTimer()
     }
 
@@ -347,7 +348,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     @objc private func handleSystemWake(_ notification: Notification) {
         guard isScreenAsleep else { return }
         isScreenAsleep = false
-        prevProxyConnBytes = nil
+        proxyTrafficTracker.reset()
         refreshStateAsync()
         startPollingTimers()
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
@@ -377,9 +378,78 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    /// O(1) stat()-gated log error monitor: only reads last 16 KB when sing-box.log actually grows.
+    /// Triggers fast failover within ~15s when the active manual node suffers repeated transport resets/timeouts.
+    private func checkLogErrorsForFastFailover() {
+        guard AppSettings.shared.autoFailover,
+              state.isConnected,
+              !isToggling,
+              !isScreenAsleep,
+              !isRunningFailover else { return }
+
+        let currentSize = backend.logFileSizeBytes()
+        if currentSize == 0 || currentSize == lastObservedLogSize {
+            if currentSize < lastObservedLogSize { lastObservedLogSize = currentSize }
+            return
+        }
+        lastObservedLogSize = currentSize
+
+        let selectorsSnapshot = state.selectors
+        let proxiesSnapshot = state.proxiesRaw
+        guard !selectorsSnapshot.isEmpty else { return }
+
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            guard let self = self,
+                  let tail = self.backend.readKernelLogTail(maxBytes: 16_384, maxLines: 120),
+                  !tail.isEmpty else { return }
+
+            let errorCounts = KernelLogErrorAnalyzer.countRecentNodeErrors(logText: tail, windowSeconds: 45)
+            guard !errorCounts.isEmpty else { return }
+
+            let now = Date()
+            var hotGroups: Set<String> = []
+            let noisyNodes = Set(errorCounts.filter { $0.value >= 3 }.keys)
+
+            for grp in selectorsSnapshot {
+                let isPrimary = grp.name.contains("节点选择")
+                let isAI = grp.name.uppercased().contains("AI")
+                guard isPrimary || isAI else { continue }
+                let active = grp.now
+                guard !active.isEmpty,
+                      active != "DIRECT",
+                      active != "REJECT",
+                      active != SingBoxBackend.aiLandingTag else { continue }
+                let curType = (proxiesSnapshot[active]?["type"] as? String) ?? ""
+                if curType == "URLTest" || curType == "Selector" || curType == "Direct" { continue }
+
+                if (errorCounts[active] ?? 0) >= 5 {
+                    if let last = self.lastFastFailoverByGroup[grp.name], now.timeIntervalSince(last) < 90 {
+                        continue
+                    }
+                    hotGroups.insert(grp.name)
+                }
+            }
+
+            if !hotGroups.isEmpty {
+                DispatchQueue.main.async {
+                    for g in hotGroups { self.lastFastFailoverByGroup[g] = now }
+                    self.runFailoverCheckIfNeeded(
+                        restrictToGroups: hotGroups,
+                        fastOnErrorBurst: true,
+                        avoidNodes: noisyNodes
+                    )
+                }
+            }
+        }
+    }
+
     /// Lightweight sticky failover: NEVER switches while the current node is healthy;
-    /// only switches after 2 consecutive probe failures on the active manual node.
-    private func runFailoverCheckIfNeeded() {
+    /// switches on 2 consecutive probe failures (or rapidly when sing-box.log shows a transport error burst).
+    private func runFailoverCheckIfNeeded(
+        restrictToGroups: Set<String>? = nil,
+        fastOnErrorBurst: Bool = false,
+        avoidNodes: Set<String> = []
+    ) {
         guard AppSettings.shared.autoFailover,
               state.isConnected,
               !isToggling,
@@ -387,16 +457,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
               !isRunningFailover else { return }
 
         isRunningFailover = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
+        Task { [weak self] in
             guard let self = self else { return }
             defer {
-                DispatchQueue.main.async { self.isRunningFailover = false }
+                Task { @MainActor in self.isRunningFailover = false }
             }
 
-            let snap = self.fetchStateSync(includeProxies: true)
+            let snap = await self.fetchStateAsync(includeProxies: true)
             guard snap.isConnected, !snap.selectors.isEmpty else { return }
 
-            // Watch primary proxy group (and AI group if distinct & manual)
             var targets: [ProxyGroupInfo] = []
             if let primary = snap.selectors.first(where: { $0.name.contains("节点选择") }) ?? snap.selectors.first {
                 targets.append(primary)
@@ -404,6 +473,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             if let aiGrp = snap.selectors.first(where: { $0.name.uppercased().contains("AI") }),
                !targets.contains(where: { $0.name == aiGrp.name }) {
                 targets.append(aiGrp)
+            }
+            if let filter = restrictToGroups {
+                targets = targets.filter { filter.contains($0.name) }
             }
 
             let probeParam = AppSettings.shared.speedTestURL
@@ -423,21 +495,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 let encNode = current.addingPercentEncoding(withAllowedCharacters: allowed) ?? current
                 let probePath = "/proxies/\(encNode)/delay?url=\(probeParam)&timeout=3500"
 
-                // First probe
-                if let res1 = self.fetchJSONSync(path: probePath, timeout: 4.5),
-                   let d1 = res1["delay"] as? Int, d1 > 0 {
-                    continue
-                }
-                // Wait 3s and confirm second consecutive failure before switching
-                Thread.sleep(forTimeInterval: 3.0)
-                if let res2 = self.fetchJSONSync(path: probePath, timeout: 4.5),
-                   let d2 = res2["delay"] as? Int, d2 > 0 {
-                    continue
+                if !fastOnErrorBurst {
+                    if let res1 = await self.apiClient.getJSON(path: probePath, timeout: 4.5),
+                       let d1 = res1["delay"] as? Int, d1 > 0 {
+                        continue
+                    }
+                    try? await Task.sleep(nanoseconds: 3_000_000_000)
+                    if let res2 = await self.apiClient.getJSON(path: probePath, timeout: 4.5),
+                       let d2 = res2["delay"] as? Int, d2 > 0 {
+                        continue
+                    }
                 }
 
-                // Confirmed broken node -> probe group and switch to fastest healthy node
                 let encGrp = grp.name.addingPercentEncoding(withAllowedCharacters: allowed) ?? grp.name
-                guard let groupRes = self.fetchJSONSync(path: "/group/\(encGrp)/delay?url=\(probeParam)&timeout=3500", timeout: 5.0) else {
+                guard let groupRes = await self.apiClient.getJSON(path: "/group/\(encGrp)/delay?url=\(probeParam)&timeout=3500", timeout: 5.0) else {
                     continue
                 }
                 let isAIGroup = grp.name.uppercased().contains("AI")
@@ -445,6 +516,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 var bestDelay = Int.max
                 for candidate in grp.all {
                     if candidate == current || candidate == "DIRECT" || candidate == "REJECT" { continue }
+                    if avoidNodes.contains(candidate) { continue }
                     let cType = (snap.proxiesRaw[candidate]?["type"] as? String) ?? ""
                     if cType == "Selector" || cType == "URLTest" || cType == "Direct" || cType == "Block" { continue }
                     if isAIGroup {
@@ -457,10 +529,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                     }
                 }
                 guard let replacement = bestName else { continue }
-                self.sendAPIRequest(method: "PUT", path: "/proxies/\(encGrp)", body: ["name": replacement])
-                self.refreshStateAsync()
+                _ = await self.apiClient.send(method: "PUT", path: "/proxies/\(encGrp)", body: ["name": replacement])
+                await MainActor.run {
+                    self.refreshStateAsync()
+                }
+                let reasonTitle = fastOnErrorBurst ? "SFMBar · 节点频繁断连已自动切换" : "SFMBar · 节点故障已自动切换"
                 self.postSystemNotification(
-                    title: "SFMBar · 节点故障已自动切换",
+                    title: reasonTitle,
                     body: "\(self.cleanTitle(grp.name))已切至 \(replacement) · \(bestDelay)ms"
                 )
             }
@@ -498,7 +573,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func showContextMenu() {
-        state = fetchStateSync(includeProxies: true)
+        // Non-blocking: open immediately using cached state (0ms UI lag);
+        // only fall back to a brief bounded fetch if connected with empty selectors.
+        if state.isConnected && state.selectors.isEmpty {
+            state = fetchStateSync(includeProxies: true)
+        }
         if !isDemoRunning && !isToggling {
             updateConnectionIcon(connected: state.isConnected)
         }
@@ -509,6 +588,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
+
+        refreshStateAsync()
     }
 
     private func openSettingsWindow() {
@@ -525,6 +606,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                         }
                     }
                     self.renderCurrentActivity(force: true)
+                    self.syncTrafficStreamState()
                 },
                 onPreviewDemo: { [weak self] in
                     self?.runPreviewDemo()
@@ -656,16 +738,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 },
                 closeConnection: { [weak self] connID, done in
                     guard let self = self else { done(); return }
-                    DispatchQueue.global(qos: .userInitiated).async {
+                    Task { [weak self] in
+                        guard let self = self else { done(); return }
                         let encoded = connID.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? connID
-                        self.sendSimpleAPIRequest(method: "DELETE", path: "/connections/\(encoded)")
+                        _ = await self.apiClient.send(method: "DELETE", path: "/connections/\(encoded)")
                         done()
                     }
                 },
                 closeAllConnections: { [weak self] done in
                     guard let self = self else { done(); return }
-                    DispatchQueue.global(qos: .userInitiated).async {
-                        self.sendSimpleAPIRequest(method: "DELETE", path: "/connections")
+                    Task { [weak self] in
+                        guard let self = self else { done(); return }
+                        _ = await self.apiClient.send(method: "DELETE", path: "/connections")
                         done()
                     }
                 }
@@ -874,7 +958,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func readLastKernelLogLine() -> String? {
-        guard let raw = try? String(contentsOfFile: backend.logFilePath, encoding: .utf8),
+        guard let raw = backend.readKernelLogTail(maxBytes: 16_384, maxLines: 40),
               let last = raw.split(separator: "\n")
                 .map({ String($0).trimmingCharacters(in: .whitespacesAndNewlines) })
                 .last(where: { !$0.isEmpty }) else {
@@ -922,13 +1006,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private func notifyUnexpectedKernelExit() {
         // Immediately clear volatile macOS DNS override so a crashed kernel never strands DNS
         _ = backend.ctl("stop")
-        let logTail: String
-        if let raw = try? String(contentsOfFile: backend.logFilePath, encoding: .utf8),
-           let lastErr = raw.split(separator: "\n").map({ String($0).trimmingCharacters(in: .whitespacesAndNewlines) }).last(where: { !$0.isEmpty }) {
-            logTail = String(lastErr.prefix(120))
-        } else {
-            logTail = "请打开「连接与日志」查看内核日志"
-        }
+        let logTail = readLastKernelLogLine() ?? "请打开「连接与日志」查看内核日志"
         postSystemNotification(title: "SFMBar · 代理内核意外退出", body: logTail)
     }
 
@@ -1013,6 +1091,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    private func fetchStateAsync(includeProxies: Bool = true) async -> SFMState {
+        var s = SFMState()
+        guard let cfg = await apiClient.getJSON(path: "/configs", timeout: 0.35) else {
+            s.ncStatus = "Disconnected"
+            return s
+        }
+        s.ncStatus = "Connected"
+        s.mode = cfg["mode"] as? String ?? ""
+        s.modeList = cfg["mode-list"] as? [String] ?? []
+        guard includeProxies else { return s }
+
+        if let pRoot = await apiClient.getJSON(path: "/proxies", timeout: 0.5),
+           let proxies = pRoot["proxies"] as? [String: [String: Any]] {
+            populateProxies(proxies, into: &s)
+        }
+        return s
+    }
+
     private func fetchStateSync(includeProxies: Bool = true) -> SFMState {
         var s = SFMState()
         guard let cfg = fetchJSONSync(path: "/configs", timeout: 0.35) else {
@@ -1026,36 +1122,40 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
         if let pRoot = fetchJSONSync(path: "/proxies", timeout: 0.5),
            let proxies = pRoot["proxies"] as? [String: [String: Any]] {
-            s.proxiesRaw = proxies
-            var delays = cachedDelays
-            var list: [ProxyGroupInfo] = []
-            for (name, info) in proxies {
-                if let hist = info["history"] as? [[String: Any]],
-                   let last = hist.last,
-                   let d = last["delay"] as? Int, d > 0 {
-                    delays[name] = d
-                }
-                let typ = info["type"] as? String ?? ""
-                let all = info["all"] as? [String] ?? []
-                if typ == "Selector" && !all.isEmpty {
-                    let now = info["now"] as? String ?? ""
-                    list.append(ProxyGroupInfo(name: name, now: now, all: all))
-                }
-            }
-            list.sort { a, b in
-                let rank: (String) -> Int = { n in
-                    if n.contains("节点选择") { return 0 }
-                    if n.contains("AI") { return 1 }
-                    return 2
-                }
-                let ra = rank(a.name), rb = rank(b.name)
-                if ra != rb { return ra < rb }
-                return a.name < b.name
-            }
-            s.selectors = list
-            s.delays = delays
+            populateProxies(proxies, into: &s)
         }
         return s
+    }
+
+    private func populateProxies(_ proxies: [String: [String: Any]], into s: inout SFMState) {
+        s.proxiesRaw = proxies
+        var delays = cachedDelays
+        var list: [ProxyGroupInfo] = []
+        for (name, info) in proxies {
+            if let hist = info["history"] as? [[String: Any]],
+               let last = hist.last,
+               let d = last["delay"] as? Int, d > 0 {
+                delays[name] = d
+            }
+            let typ = info["type"] as? String ?? ""
+            let all = info["all"] as? [String] ?? []
+            if typ == "Selector" && !all.isEmpty {
+                let now = info["now"] as? String ?? ""
+                list.append(ProxyGroupInfo(name: name, now: now, all: all))
+            }
+        }
+        list.sort { a, b in
+            let rank: (String) -> Int = { n in
+                if n.contains("节点选择") { return 0 }
+                if n.contains("AI") { return 1 }
+                return 2
+            }
+            let ra = rank(a.name), rb = rank(b.name)
+            if ra != rb { return ra < rb }
+            return a.name < b.name
+        }
+        s.selectors = list
+        s.delays = delays
     }
 
     // MARK: - Subscription Usage Refresh & Profile Actions
@@ -1198,103 +1298,117 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
-    private func pollProxyTrafficAsync() {
-        guard !isDemoRunning, !isScreenAsleep else { return }
+    /// Hybrid zero-idle-churn traffic monitor:
+    /// Subscribes to ws://127.0.0.1:9090/traffic (~27 bytes/sec).
+    /// When total traffic is 0 (or below threshold with speed text off), skips /connections completely.
+    /// Only when traffic is active does it fetch minimal Codable /connections to isolate proxy-only rates.
+    private func syncTrafficStreamState() {
         let style = AppSettings.shared.trafficStyle
         let showSpeed = AppSettings.shared.showMenuBarSpeed
-        if style == .off && !showSpeed {
-            prevProxyConnBytes = nil
-            lastUpRate = 0
-            lastDownRate = 0
-            stopBlinkTimer()
-            setActivity(state.isConnected ? .idle : .disconnected)
-            return
-        }
+        let wantStream = !isScreenAsleep && !isDemoRunning && !isToggling && state.isConnected && (style != .off || showSpeed)
 
-        guard state.isConnected, !isToggling, !isPollingTraffic else {
-            // Do not reset the icon while a toggle is in flight: state.isConnected
-            // is still the *old* value then, which made the icon flip off again
-            // right after the optimistic on/off update.
-            if !state.isConnected && !isToggling {
-                prevProxyConnBytes = nil
-                lastUpRate = 0
-                lastDownRate = 0
-                stopBlinkTimer()
-                setActivity(.disconnected)
-                updateToolTipIfNeeded(up: 0, down: 0)
+        if !wantStream {
+            trafficReconnectWorkItem?.cancel()
+            trafficReconnectWorkItem = nil
+            apiClient.stopTrafficStream()
+            proxyTrafficTracker.reset()
+            if !isDemoRunning && !isToggling {
+                if !state.isConnected {
+                    lastUpRate = 0
+                    lastDownRate = 0
+                    stopBlinkTimer()
+                    setActivity(.disconnected)
+                    updateToolTipIfNeeded(up: 0, down: 0)
+                } else if style == .off && !showSpeed {
+                    lastUpRate = 0
+                    lastDownRate = 0
+                    stopBlinkTimer()
+                    setActivity(.idle)
+                }
             }
             return
         }
 
-        isPollingTraffic = true
-        DispatchQueue.global(qos: .utility).async { [weak self] in
-            guard let self = self else { return }
-            defer {
-                DispatchQueue.main.async { self.isPollingTraffic = false }
-            }
-            guard let root = self.fetchJSONSync(path: "/connections", timeout: 0.6),
-                  let conns = root["connections"] as? [[String: Any]] else {
-                return
-            }
-
-            var current: [String: (up: Int64, down: Int64)] = [:]
-            var deltaUp: Int64 = 0
-            var deltaDown: Int64 = 0
-            let isFirstSample = (self.prevProxyConnBytes == nil)
-
-            for c in conns {
-                guard let id = c["id"] as? String else { continue }
-                let chains = c["chains"] as? [String] ?? []
-                let isDirectOrReject = chains.isEmpty || chains.contains("DIRECT") || chains.contains("REJECT")
-                if isDirectOrReject { continue }
-
-                let up = (c["upload"] as? NSNumber)?.int64Value ?? 0
-                let down = (c["download"] as? NSNumber)?.int64Value ?? 0
-                current[id] = (up, down)
-
-                if !isFirstSample {
-                    if let prev = self.prevProxyConnBytes?[id] {
-                        if up > prev.up { deltaUp += (up - prev.up) }
-                        if down > prev.down { deltaDown += (down - prev.down) }
-                    } else {
-                        deltaUp += up
-                        deltaDown += down
+        guard !apiClient.isTrafficStreamActive else { return }
+        apiClient.startTrafficStream(
+            onSample: { [weak self] sample in
+                DispatchQueue.main.async { [weak self] in
+                    self?.handleTrafficStreamSample(sample)
+                }
+            },
+            onDisconnect: { [weak self] in
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.proxyTrafficTracker.reset()
+                    self.trafficReconnectWorkItem?.cancel()
+                    let work = DispatchWorkItem { [weak self] in
+                        self?.syncTrafficStreamState()
                     }
+                    self.trafficReconnectWorkItem = work
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 2.0, execute: work)
                 }
             }
+        )
+    }
 
-            self.prevProxyConnBytes = current
+    private func handleTrafficStreamSample(_ sample: TrafficSample) {
+        guard !isDemoRunning, !isScreenAsleep, !isToggling, state.isConnected else { return }
+        let style = AppSettings.shared.trafficStyle
+        let showSpeed = AppSettings.shared.showMenuBarSpeed
+        guard style != .off || showSpeed else {
+            syncTrafficStreamState()
+            return
+        }
 
-            let threshold = Int64(AppSettings.shared.trafficThresholdKB) * 1024
-            let hasUp = deltaUp >= threshold
-            let hasDown = deltaDown >= threshold
-            let nextActivity: TrafficActivity
-            if hasUp && hasDown {
-                if style == .dominant {
-                    nextActivity = (deltaUp > deltaDown) ? .upload : .download
-                } else {
-                    nextActivity = .both
-                }
-            } else if hasUp {
-                nextActivity = .upload
-            } else if hasDown {
-                nextActivity = .download
-            } else {
-                nextActivity = .idle
-            }
+        let threshold = Int64(AppSettings.shared.trafficThresholdKB) * 1024
+        if (sample.up == 0 && sample.down == 0) || (!showSpeed && sample.up < threshold && sample.down < threshold) {
+            applyProxyTrafficDelta(up: 0, down: 0, style: style, showSpeed: showSpeed)
+            return
+        }
 
-            DispatchQueue.main.async {
-                guard self.state.isConnected, !self.isToggling, !self.isDemoRunning else { return }
-                let speedChanged = (self.lastUpRate != deltaUp || self.lastDownRate != deltaDown)
-                self.lastUpRate = deltaUp
-                self.lastDownRate = deltaDown
-                self.setActivity(nextActivity)
-                if showSpeed && speedChanged {
-                    self.renderCurrentActivity(force: false)
-                }
-                self.updateToolTipIfNeeded(up: deltaUp, down: deltaDown)
+        guard !isSamplingConnections else { return }
+        isSamplingConnections = true
+        Task { [weak self] in
+            guard let self = self else { return }
+            let items = await self.apiClient.getMinimalConnections(timeout: 0.6)
+            await MainActor.run {
+                self.isSamplingConnections = false
+                guard self.state.isConnected, !self.isToggling, !self.isDemoRunning,
+                      let items = items else { return }
+                let delta = self.proxyTrafficTracker.consume(items)
+                self.applyProxyTrafficDelta(
+                    up: delta.up,
+                    down: delta.down,
+                    style: AppSettings.shared.trafficStyle,
+                    showSpeed: AppSettings.shared.showMenuBarSpeed
+                )
             }
         }
+    }
+
+    private func applyProxyTrafficDelta(up deltaUp: Int64, down deltaDown: Int64, style: TrafficDisplayStyle, showSpeed: Bool) {
+        let threshold = Int64(AppSettings.shared.trafficThresholdKB) * 1024
+        let hasUp = deltaUp >= threshold
+        let hasDown = deltaDown >= threshold
+        let nextActivity: TrafficActivity
+        if hasUp && hasDown {
+            nextActivity = (style == .dominant) ? ((deltaUp > deltaDown) ? .upload : .download) : .both
+        } else if hasUp {
+            nextActivity = .upload
+        } else if hasDown {
+            nextActivity = .download
+        } else {
+            nextActivity = .idle
+        }
+
+        let speedChanged = (lastUpRate != deltaUp || lastDownRate != deltaDown)
+        lastUpRate = deltaUp
+        lastDownRate = deltaDown
+        setActivity(nextActivity)
+        if showSpeed && speedChanged {
+            renderCurrentActivity(force: false)
+        }
+        updateToolTipIfNeeded(up: deltaUp, down: deltaDown)
     }
 
     private func updateToolTipIfNeeded(up: Int64, down: Int64) {
@@ -1332,7 +1446,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func updateConnectionIcon(connected: Bool) {
         if !connected {
-            prevProxyConnBytes = nil
+            proxyTrafficTracker.reset()
             stopBlinkTimer()
             setActivity(.disconnected)
             updateToolTipIfNeeded(up: 0, down: 0)
@@ -1340,6 +1454,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             setActivity(.idle)
             updateToolTipIfNeeded(up: lastUpRate, down: lastDownRate)
         }
+        syncTrafficStreamState()
     }
 
     private func setActivity(_ activity: TrafficActivity) {
@@ -2339,19 +2454,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             triggerDaemonInstall()
         case "mode":
             let mode = payload.arg1
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-                self?.sendAPIRequest(method: "PATCH", path: "/configs", body: ["mode": mode])
-                self?.refreshStateAsync()
+            Task { [weak self] in
+                guard let self = self else { return }
+                _ = await self.apiClient.send(method: "PATCH", path: "/configs", body: ["mode": mode])
+                await MainActor.run { self.refreshStateAsync() }
             }
         case "select":
             let group = payload.arg1
             let node = payload.arg2
-            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            Task { [weak self] in
+                guard let self = self else { return }
                 var allowed = CharacterSet.urlPathAllowed
                 allowed.remove(charactersIn: "/")
                 let encoded = group.addingPercentEncoding(withAllowedCharacters: allowed) ?? group
-                self?.sendAPIRequest(method: "PUT", path: "/proxies/\(encoded)", body: ["name": node])
-                self?.refreshStateAsync()
+                _ = await self.apiClient.send(method: "PUT", path: "/proxies/\(encoded)", body: ["name": node])
+                await MainActor.run { self.refreshStateAsync() }
             }
         case "openConfigManager":
             openConfigManagerWindow()
@@ -2372,48 +2489,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
-    // MARK: - Loopback Clash API
+    // MARK: - Loopback Clash API Bridges
 
     private func fetchJSONSync(path: String, timeout: TimeInterval = 0.6) -> [String: Any]? {
-        guard let url = URL(string: "\(apiBase)\(path)") else { return nil }
-        var req = URLRequest(url: url, cachePolicy: .reloadIgnoringLocalCacheData, timeoutInterval: timeout)
-        req.httpMethod = "GET"
-
-        let sem = DispatchSemaphore(value: 0)
-        var result: [String: Any]?
-        localAPISession.dataTask(with: req) { data, _, _ in
-            if let data = data,
-               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
-                result = obj
-            }
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + timeout + 0.2)
-        return result
-    }
-
-    private func sendSimpleAPIRequest(method: String, path: String) {
-        guard let url = URL(string: "\(apiBase)\(path)") else { return }
-        var req = URLRequest(url: url, timeoutInterval: 2.0)
-        req.httpMethod = method
-        let sem = DispatchSemaphore(value: 0)
-        localAPISession.dataTask(with: req) { _, _, _ in
-            sem.signal()
-        }.resume()
-        _ = sem.wait(timeout: .now() + 2.5)
+        apiClient.getJSONSync(path: path, timeout: timeout)
     }
 
     private func sendAPIRequest(method: String, path: String, body: [String: Any]) {
-        guard let url = URL(string: "\(apiBase)\(path)"),
-              let data = try? JSONSerialization.data(withJSONObject: body) else { return }
-        var req = URLRequest(url: url, timeoutInterval: 2.0)
-        req.httpMethod = method
-        req.httpBody = data
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         let sem = DispatchSemaphore(value: 0)
-        localAPISession.dataTask(with: req) { _, _, _ in
+        Task {
+            _ = await self.apiClient.send(method: method, path: path, body: body)
             sem.signal()
-        }.resume()
+        }
         _ = sem.wait(timeout: .now() + 2.5)
     }
 }

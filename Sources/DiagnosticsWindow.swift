@@ -454,12 +454,9 @@ final class DiagnosticsWindowController: NSWindowController, NSWindowDelegate, N
     }
 
     private func refreshLogs() {
-        let path = SingBoxBackend.shared.logFilePath
         DispatchQueue.global(qos: .utility).async { [weak self] in
             let text: String
-            if let raw = try? String(contentsOfFile: path, encoding: .utf8) {
-                let lines = raw.split(separator: "\n", omittingEmptySubsequences: false)
-                let tail = lines.suffix(300).joined(separator: "\n")
+            if let tail = SingBoxBackend.shared.readKernelLogTail(maxBytes: 65_536, maxLines: 300) {
                 text = tail.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
                     ? "当前暂无告警或错误日志"
                     : tail

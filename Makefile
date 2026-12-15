@@ -5,7 +5,7 @@ INSTALL_PATH := $(HOME)/Applications/$(APP_NAME).app
 VERSION := $(shell /usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" Resources/Info.plist 2>/dev/null || echo "1.0.0")
 ARCHIVE := $(DIST_DIR)/$(APP_NAME)-$(VERSION)-macos-universal.zip
 
-.PHONY: all build universal install run daemon-install daemon-uninstall icon dist clean
+.PHONY: all build universal install run daemon-install daemon-uninstall icon test dist clean
 
 all: build
 
@@ -28,6 +28,17 @@ daemon-uninstall:
 
 icon:
 	@swift ./Scripts/gen_icon.swift
+
+test:
+	@mkdir -p "$(BUILD_DIR)"
+	@swiftc -swift-version 5 -framework Cocoa -framework Network \
+		Sources/Models.swift \
+		Sources/ProfileStore.swift \
+		Sources/ClashAPIClient.swift \
+		Tests/SFMBarTests.swift \
+		-o "$(BUILD_DIR)/SFMBarTests"
+	@"$(BUILD_DIR)/SFMBarTests"
+	@rm -f "$(BUILD_DIR)/SFMBarTests"
 
 dist: universal
 	@mkdir -p "$(DIST_DIR)"
