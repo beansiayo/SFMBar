@@ -253,6 +253,19 @@ SCUTIL_EOF
   flush_macos_dns
 }
 
+do_refresh_dns() {
+  if ! is_running; then
+    clear_system_dns
+    return 0
+  fi
+  local dns_ip
+  dns_ip="\$(resolve_tun_dns)"
+  if /usr/sbin/scutil --dns 2>/dev/null | /usr/bin/grep -Fq "nameserver[0] : \$dns_ip"; then
+    return 0
+  fi
+  set_system_dns
+}
+
 do_stop() {
   clear_system_dns
   if is_running; then
@@ -305,6 +318,9 @@ case "\${1:-status}" in
     else
       echo "Disconnected"
     fi
+    ;;
+  refresh-dns|ensure-dns)
+    do_refresh_dns
     ;;
   stop-sfm)
     /usr/sbin/scutil --nc stop SFM >/dev/null 2>&1 || true

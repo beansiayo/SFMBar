@@ -2,6 +2,12 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.7] - 2026-12-23
+
+### Fixed
+- **Automatic System DNS Re-Takeover (`DNS 自动重新接管`)**: macOS can drop SFMBar's volatile supplemental DNS state after sleep/wake, network changes, or VPN/interface transitions, causing the system to fall back to the ISP DNS and fail to resolve sites like Google. `sfmbar-ctl` now provides `refresh-dns` / `ensure-dns`, which re-applies the TUN DNS (`172.19.0.2`) and flushes the DNS cache only when it is missing (no-op when already healthy, clears stale state if the kernel is stopped). The app runs this check on network changes, after system wake, and every 30 seconds while connected.
+- **Service Script Upgrade Note**: Existing installations should click **“重装”** next to 内核服务 in Settings → 内核 after upgrading so `/usr/local/libexec/sfmbar-ctl` includes the new `refresh-dns` command. Fresh installations include it automatically.
+
 ## [1.1.6] - 2026-12-15
 
 ### Fixed

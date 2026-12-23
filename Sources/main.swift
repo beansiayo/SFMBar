@@ -125,6 +125,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var autoUpdateTimer: Timer?
     private var failoverTimer: Timer?
     private var errorWatchTimer: Timer?
+    private var dnsWatchTimer: Timer?
+    private var isRefreshingDNS = false
     private var blinkTimer: Timer?
     private var blinkPhase = false
     private var isAutoUpdatingSubs = false
@@ -255,6 +257,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 }
                 guard prev != sig else { return }
                 self.lastNetworkSignature = sig
+                self.ensureSystemDNSIfNeeded()
 
                 guard AppSettings.shared.flushOnNetworkChange,
                       self.state.isConnected,
@@ -322,7 +325,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         errWatchT.tolerance = 3.0
         errorWatchTimer = errWatchT
 
+        let dnsWatchT = Timer.scheduledTimer(withTimeInterval: 30.0, repeats: true) { [weak self] _ in
+            self?.ensureSystemDNSIfNeeded()
+        }
+        dnsWatchT.tolerance = 5.0
+        dnsWatchTimer = dnsWatchT
+
         syncTrafficStreamState()
+    }
+
+    /// Re-applies SFMBar's supplemental system DNS if macOS dropped it after a
+    /// VPN/interface transition or wake. The ctl command is a cheap no-op when DNS is intact.
+    private func ensureSystemDNSIfNeeded() {
+        guard state.isConnected, !isToggling, !isScreenAsleep, !isRefreshingDNS,
+              backend.isDaemonInstalled else { return }
+        isRefreshingDNS = true
+        let backend = self.backend
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            _ = backend.ctl("refresh-dns")
+            DispatchQueue.main.async { self?.isRefreshingDNS = false }
+        }
     }
 
     private func stopPollingTimers() {
@@ -334,6 +356,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         failoverTimer = nil
         errorWatchTimer?.invalidate()
         errorWatchTimer = nil
+        dnsWatchTimer?.invalidate()
+        dnsWatchTimer = nil
         trafficReconnectWorkItem?.cancel()
         trafficReconnectWorkItem = nil
         apiClient.stopTrafficStream()
@@ -351,6 +375,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         proxyTrafficTracker.reset()
         refreshStateAsync()
         startPollingTimers()
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+            self?.ensureSystemDNSIfNeeded()
+        }
         DispatchQueue.main.asyncAfter(deadline: .now() + 4.0) { [weak self] in
             self?.runScheduledSubUpdateIfNeeded()
         }
