@@ -266,6 +266,13 @@ do_refresh_dns() {
   set_system_dns
 }
 
+do_reset_dns() {
+  clear_system_dns
+  if is_running; then
+    set_system_dns
+  fi
+}
+
 do_stop() {
   clear_system_dns
   if is_running; then
@@ -322,12 +329,15 @@ case "\${1:-status}" in
   refresh-dns|ensure-dns)
     do_refresh_dns
     ;;
+  reset-dns)
+    do_reset_dns
+    ;;
   stop-sfm)
     /usr/sbin/scutil --nc stop SFM >/dev/null 2>&1 || true
     killall io.nekohasekai.sfamt.system >/dev/null 2>&1 || true
     ;;
   *)
-    echo "Usage: \$0 {start|stop|restart|status|stop-sfm}" >&2
+    echo "Usage: \$0 {start|stop|restart|status|refresh-dns|reset-dns|stop-sfm}" >&2
     exit 2
     ;;
 esac

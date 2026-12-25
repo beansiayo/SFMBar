@@ -2,6 +2,15 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.9] - 2026-12-25
+
+### Added
+- **Manual DNS Reset in Settings (`设置页一键重置 DNS`)**: Settings → 通用 → 网络与测速 now includes a **DNS 配置 → 重置 DNS** button. It runs the new `sfmbar-ctl reset-dns` command, which clears SFMBar's supplemental DNS state (`State:/Network/Service/io.sfmbar/DNS`), flushes the macOS DNS cache, and re-applies the TUN DNS while the kernel is running. The button shows `重置中…` / `已重置` feedback and reports failures in an alert.
+- **Service Script Upgrade Note**: Existing installations should click **“重装”** next to 内核服务 in Settings → 内核 after upgrading so `/usr/local/libexec/sfmbar-ctl` includes the new `reset-dns` command. Fresh installations include it automatically.
+
+### Changed
+- **Used-Traffic Label Matches Progress Bar (`用量文案与进度条统一`)**: Subscription cards now display **已用** (used upload + download) instead of **剩余**, e.g. `已用 10.7 GB / 100 GB · 2027-06-26`, so the text and progress bar both represent used traffic. Hover tooltip and refresh-button tooltip were updated accordingly.
+
 ## [1.1.8] - 2026-12-25
 
 ### Fixed

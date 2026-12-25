@@ -376,7 +376,7 @@ final class ProfileCardRowView: NSView, HoverableMenuRow {
         sym?.isTemplate = true
         refreshIconView.image = sym
         refreshIconView.imageScaling = .scaleNone
-        refreshIconView.toolTip = "刷新剩余流量"
+        refreshIconView.toolTip = "刷新已用流量"
         refreshIconView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(refreshIconView)
 

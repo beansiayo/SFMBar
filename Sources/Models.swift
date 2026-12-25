@@ -496,7 +496,7 @@ struct SubscriptionUsageInfo: Codable {
     var summaryText: String {
         var parts: [String] = []
         if total > 0 {
-            parts.append("剩余 \(Self.formatBytes(remaining)) / \(Self.formatBytes(total))")
+            parts.append("已用 \(Self.formatBytes(used)) / \(Self.formatBytes(total))")
         } else {
             parts.append("已用 \(Self.formatBytes(used))")
         }

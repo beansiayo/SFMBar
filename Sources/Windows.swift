@@ -264,6 +264,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
     private var trafficStylePopup: NSPopUpButton!
     private var thresholdPopup: NSPopUpButton!
     private var speedURLPopup: NSPopUpButton!
+    private var dnsResetBtn: NSButton!
     private var daemonStatusLabel: NSTextField!
     private var daemonBtn: NSButton!
     private var uninstallDaemonBtn: NSButton!
@@ -460,6 +461,11 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             makeStyledDivider(),
             makeStyledRow(title: "更新后自动重载代理", control: autoReloadSwitch)
         ]))
+        dnsResetBtn = NSButton(title: "重置 DNS", target: self, action: #selector(resetDNSClicked(_:)))
+        dnsResetBtn.bezelStyle = .rounded
+        dnsResetBtn.controlSize = .small
+        dnsResetBtn.toolTip = "清除并重新应用 SFMBar 的补充 DNS 配置，同时刷新系统 DNS 缓存"
+
         let netCard = makeStyledCard(wrapping: makeStyledVerticalList([
             makeStyledRow(title: "网络切换时清理旧连接", control: flushNetworkSwitch),
             makeStyledDivider(),
@@ -467,7 +473,9 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
             makeStyledDivider(),
             makeStyledRow(title: "IPv6 策略", control: ipv6ModePopup),
             makeStyledDivider(),
-            makeStyledRow(title: "测速地址", control: speedURLPopup)
+            makeStyledRow(title: "测速地址", control: speedURLPopup),
+            makeStyledDivider(),
+            makeStyledRow(title: "DNS 配置", control: dnsResetBtn)
         ]))
         let genSec1 = makeStyledSectionTitle("启动与订阅")
         let genSec2 = makeStyledSectionTitle("网络与测速")
@@ -905,6 +913,33 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         AppSettings.shared.speedTestURL = (sender.indexOfSelectedItem == 1)
             ? "https://www.gstatic.com/generate_204"
             : "http://cp.cloudflare.com/generate_204"
+    }
+
+    @objc private func resetDNSClicked(_ sender: NSButton) {
+        guard dnsResetBtn.isEnabled else { return }
+        dnsResetBtn.isEnabled = false
+        dnsResetBtn.title = "重置中…"
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            let res = SingBoxBackend.shared.ctl("reset-dns")
+            DispatchQueue.main.async {
+                guard let self = self else { return }
+                self.dnsResetBtn.isEnabled = true
+                if res.ok {
+                    self.dnsResetBtn.title = "已重置"
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) { [weak self] in
+                        guard let self = self, self.dnsResetBtn.title == "已重置" else { return }
+                        self.dnsResetBtn.title = "重置 DNS"
+                    }
+                } else {
+                    self.dnsResetBtn.title = "重置 DNS"
+                    let alert = NSAlert()
+                    alert.messageText = "重置 DNS 失败"
+                    alert.informativeText = res.output.isEmpty ? "未知错误" : res.output
+                    alert.alertStyle = .warning
+                    alert.runModal()
+                }
+            }
+        }
     }
 
     @objc private func previewClicked(_ sender: NSButton) { onPreviewDemo() }
