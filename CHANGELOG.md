@@ -2,6 +2,11 @@
 
 All notable changes to **SFMBar** are documented in this file.
 
+## [1.1.8] - 2026-12-25
+
+### Fixed
+- **False “Kernel Unexpectedly Exited” Alerts (`内核误判退出与误杀修复`)**: Under heavy CPU/IO load (e.g. Xcode builds), sing-box's loopback control API can occasionally respond slower than the old 0.35 s probe timeout. SFMBar would falsely conclude the kernel had exited, call `sfmbar-ctl stop` (killing the healthy kernel), and show a misleading shutdown log line such as `raw read: can't assign requested address`. The lightweight poll now uses a 1.0 s timeout and retries three times with 2.0 s timeouts before suspecting an exit, then confirms the actual process state through `sfmbar-ctl status`. The alert no longer calls `ctl stop` (it uses `refresh-dns`, which is a no-op while the kernel is alive and clears stale DNS only when stopped), fires at most once per exit, and strips ANSI escape codes from the log line shown in notifications.
+
 ## [1.1.7] - 2026-12-23
 
 ### Fixed

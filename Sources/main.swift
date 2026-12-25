@@ -121,6 +121,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private var stateGeneration = 0
     private var isScreenAsleep = false
     private var userExpectedConnected = false
+    private var isRefreshingStatus = false
+    private var hasNotifiedKernelExit = false
     private var timer: Timer?
     private var autoUpdateTimer: Timer?
     private var failoverTimer: Timer?
@@ -198,6 +200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 guard !self.isToggling, launchGeneration == self.stateGeneration else { return }
                 self.state = initState
                 self.userExpectedConnected = initState.isConnected
+                self.hasNotifiedKernelExit = false
                 if !self.isDemoRunning {
                     self.updateConnectionIcon(connected: initState.isConnected)
                 }
@@ -958,6 +961,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 guard let self = self else { return }
                 self.state = newState
                 self.userExpectedConnected = newState.isConnected
+                self.hasNotifiedKernelExit = false
                 self.isToggling = false
                 self.stateGeneration &+= 1
 
@@ -991,7 +995,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 .last(where: { !$0.isEmpty }) else {
             return nil
         }
-        return String(last.prefix(140))
+        // Strip ANSI color escapes so notifications show readable kernel logs.
+        let clean = last.replacingOccurrences(
+            of: "\u{001B}\\[[0-9;]*[A-Za-z]",
+            with: "",
+            options: .regularExpression
+        )
+        return String(clean.prefix(160))
     }
 
     func userNotificationCenter(
@@ -1031,10 +1041,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func notifyUnexpectedKernelExit() {
-        // Immediately clear volatile macOS DNS override so a crashed kernel never strands DNS
-        _ = backend.ctl("stop")
         let logTail = readLastKernelLogLine() ?? "请打开「连接与日志」查看内核日志"
         postSystemNotification(title: "SFMBar · 代理内核意外退出", body: logTail)
+        // Never call `ctl stop` here: the kernel may only be slow under heavy load,
+        // and stopping it would kill a healthy process. `refresh-dns` is a no-op
+        // while running and clears stale DNS state only if the kernel is really gone.
+        DispatchQueue.global(qos: .utility).async { [weak self] in
+            _ = self?.backend.ctl("refresh-dns")
+        }
     }
 
     private func copyTerminalProxyCommand() {
@@ -1056,6 +1070,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         DispatchQueue.main.async {
             self.cachedDelays.removeAll()
             self.state = newState
+            self.userExpectedConnected = newState.isConnected
+            self.hasNotifiedKernelExit = false
             self.isToggling = false
             self.updateConnectionIcon(connected: newState.isConnected)
             self.updateToolTipIfNeeded(up: self.lastUpRate, down: self.lastDownRate)
@@ -1063,38 +1079,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func refreshLightweightStatusAsync() {
-        if isToggling || isScreenAsleep { return }
+        if isToggling || isScreenAsleep || isRefreshingStatus { return }
+        isRefreshingStatus = true
         let generation = stateGeneration
+        let wasExpectedConnected = state.isConnected && userExpectedConnected && backend.isDaemonInstalled
         DispatchQueue.global(qos: .utility).async { [weak self] in
             guard let self = self else { return }
-            let light = self.fetchStateSync(includeProxies: false)
-            DispatchQueue.main.async { [weak self] in
-                guard let self = self, !self.isToggling,
-                      generation == self.stateGeneration else { return }
-                let wasConnected = self.state.isConnected
-                self.state.ncStatus = light.ncStatus
-                if light.isConnected {
-                    self.userExpectedConnected = true
+            let light = self.fetchStateSync(includeProxies: false, configTimeout: 1.0)
+            if light.isConnected {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.isRefreshingStatus = false
+                    guard !self.isToggling, generation == self.stateGeneration else { return }
+                    self.hasNotifiedKernelExit = false
+                    let wasConnected = self.state.isConnected
+                    self.state.ncStatus = light.ncStatus
                     if !light.mode.isEmpty { self.state.mode = light.mode }
                     if !light.modeList.isEmpty { self.state.modeList = light.modeList }
-                } else {
-                    self.state.selectors = []
-                    self.state.proxiesRaw = [:]
-                    if wasConnected && self.userExpectedConnected && self.backend.isDaemonInstalled {
-                        self.userExpectedConnected = false
-                        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                            guard let self = self else { return }
-                            if self.fetchJSONSync(path: "/configs", timeout: 0.35) == nil && !self.isToggling {
-                                self.notifyUnexpectedKernelExit()
-                            }
-                        }
+                    self.userExpectedConnected = true
+                    if !self.isDemoRunning {
+                        self.updateConnectionIcon(connected: true)
+                    }
+                    if !wasConnected {
+                        self.refreshStateAsync()
                     }
                 }
-                if !self.isDemoRunning {
-                    self.updateConnectionIcon(connected: self.state.isConnected)
+                return
+            }
+
+            if !wasExpectedConnected {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.isRefreshingStatus = false
+                    guard !self.isToggling, generation == self.stateGeneration else { return }
+                    self.state.ncStatus = "Disconnected"
+                    self.state.selectors = []
+                    self.state.proxiesRaw = [:]
+                    if !self.isDemoRunning {
+                        self.updateConnectionIcon(connected: false)
+                    }
                 }
-                if !wasConnected && self.state.isConnected {
-                    self.refreshStateAsync()
+                return
+            }
+
+            // One missed probe is not enough: under heavy CPU/IO load sing-box's
+            // loopback API can take longer than the lightweight timeout. Retry
+            // with generous timeouts before treating the kernel as gone.
+            var recovered = false
+            for attempt in 0..<3 {
+                if attempt > 0 { Thread.sleep(forTimeInterval: 0.8) }
+                if self.apiClient.getJSONSync(path: "/configs", timeout: 2.0) != nil {
+                    recovered = true
+                    break
+                }
+            }
+            if recovered {
+                DispatchQueue.main.async { [weak self] in
+                    guard let self = self else { return }
+                    self.isRefreshingStatus = false
+                    guard !self.isToggling, generation == self.stateGeneration else { return }
+                    self.hasNotifiedKernelExit = false
+                    self.state.ncStatus = "Connected"
+                    self.userExpectedConnected = true
+                    if !self.isDemoRunning {
+                        self.updateConnectionIcon(connected: true)
+                    }
+                }
+                return
+            }
+
+            // API is still unreachable; verify the actual kernel process state
+            // before notifying so a merely busy kernel is never killed or alerted.
+            let status = self.backend.ctl("status")
+            let confirmedDead = status.ok && status.output == "Disconnected"
+            DispatchQueue.main.async { [weak self] in
+                guard let self = self else { return }
+                self.isRefreshingStatus = false
+                guard !self.isToggling, generation == self.stateGeneration else { return }
+                guard confirmedDead else {
+                    // Process is still alive (or status unknown): keep current
+                    // state and let the next poll retry without interrupting.
+                    return
+                }
+                self.state.ncStatus = "Disconnected"
+                self.state.selectors = []
+                self.state.proxiesRaw = [:]
+                self.userExpectedConnected = false
+                if !self.isDemoRunning {
+                    self.updateConnectionIcon(connected: false)
+                }
+                if !self.hasNotifiedKernelExit {
+                    self.hasNotifiedKernelExit = true
+                    self.notifyUnexpectedKernelExit()
                 }
             }
         }
@@ -1136,9 +1212,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         return s
     }
 
-    private func fetchStateSync(includeProxies: Bool = true) -> SFMState {
+    private func fetchStateSync(includeProxies: Bool = true, configTimeout: TimeInterval = 0.35) -> SFMState {
         var s = SFMState()
-        guard let cfg = fetchJSONSync(path: "/configs", timeout: 0.35) else {
+        guard let cfg = fetchJSONSync(path: "/configs", timeout: configTimeout) else {
             s.ncStatus = "Disconnected"
             return s
         }
